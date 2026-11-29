@@ -1,5 +1,9 @@
 # Changelog
 
+## v6.4.1 - 2026-11-29
+
+- Fix a deferred HLS preflight stall after short bumpers during long-running Firefox sessions: set `autoStartLoad: false` while a `startFragPrefetch: false` preflight is detached during an active entry crossfade, then re-enable `autoStartLoad` and call `startLoad(-1)` synchronously on `MEDIA_ATTACHED` so Fragment 0 begins loading immediately instead of waiting on a throttled or delayed main-thread `hls.js` interval tick.
+
 ## v6.4.0 - 2026-11-18
 
 - Add an optional Spotify-style **True DJ** mode via the headphones toggle beside **PiP** in the player header and **Settings → DJ**. True DJ always starts **off** on page load while keeping your saved voice, mood, and mixing preferences, and resets cleanly when a session ends so starting a DJ session is always a single click with zero background worker activity or downloads while off.

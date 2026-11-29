@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.0
+// @version      6.4.1
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -13357,6 +13357,7 @@ async function prepareHlsDeck(audio, index, streamUrl, timeout, signal, isCurren
     ? Math.max(0, Math.round(performance.now() - hlsStartedAt)) : 0;
   let readinessSettled = false;
   let reportedFatal = false;
+  let deferredPreflightStartTriggered = false;
   const onHlsError = (_event, data) => {
     if (!data || state._deckHlsPlayers[index] !== player || state._decks[index] !== audio) return;
     const errorType = hlsDiagnosticCode(data.type);
@@ -13421,9 +13422,21 @@ async function prepareHlsDeck(audio, index, streamUrl, timeout, signal, isCurren
     }
   };
   const onMediaAttached = () => {
-    if (diagnosticTrace && state._deckHlsPlayers[index] === player) {
+    if (state._deckHlsPlayers[index] !== player || state._decks[index] !== audio) return;
+    if (diagnosticTrace) {
       diagnosticTrace.hlsMediaAttached = true;
       diagnosticTrace.hlsMediaAttachedElapsedMs = hlsElapsedMs();
+    }
+    // A deferred preflight (startFragPrefetch: false) parses the manifest while
+    // detached. Kick startLoad(-1) synchronously on MEDIA_ATTACHED so Fragment 0
+    // does not wait on hls.js's main-thread setInterval tick if browser timers stall.
+    if (preflight && preflight.startFragPrefetch === false && !deferredPreflightStartTriggered
+        && !signal?.aborted && isCurrent()) {
+      deferredPreflightStartTriggered = true;
+      if (player.config) player.config.autoStartLoad = true;
+      if (Array.isArray(player.levels) && player.levels.length && !audio.buffered?.length) {
+        try { player.startLoad?.(-1); } catch (_) {}
+      }
     }
   };
   const onManifestParsed = () => {
@@ -13472,6 +13485,9 @@ async function prepareHlsDeck(audio, index, streamUrl, timeout, signal, isCurren
     if (HlsCtor.Events.FRAG_BUFFERED) player.on(HlsCtor.Events.FRAG_BUFFERED, onFragmentBuffered);
     const readiness = waitForDeck(audio, timeout, waitController.signal, isCurrent, diagnosticTrace);
     if (!preflight) player.loadSource(streamUrl);
+    else if (preflight.startFragPrefetch === false && !HlsCtor.Events.MEDIA_ATTACHED && player.config) {
+      player.config.autoStartLoad = true;
+    }
     player.attachMedia(audio);
     const ready = await readiness;
     readinessSettled = true;
@@ -15497,15 +15513,17 @@ function preflightCrossfadeHls(record, streamUrls) {
     if (drmContext) return;
     const entryFadeBudget = Math.min(configuredFadeSeconds, currentDuration / 2);
     const soloHeadroom = currentDuration - entryFadeBudget * 2;
+    const startFragPrefetch = !state._crossfading || soloHeadroom < 1.5;
     player = new HlsCtor({
       ...soundCloudHlsConfig(drmContext, {
         signal: record.controller.signal,
         isCurrent: () => !record.isCurrent || record.isCurrent(),
       }),
-      startFragPrefetch: !state._crossfading || soloHeadroom < 1.5,
+      startFragPrefetch,
+      autoStartLoad: startFragPrefetch,
     });
     const preflight = {
-      player, streamUrl, failed: false, adopted: false,
+      player, streamUrl, startFragPrefetch, failed: false, adopted: false,
       events: HlsCtor.Events, onError: null,
     };
     if (state._transitionDiagnostics) observeTransitionHls(player, HlsCtor.Events, {
