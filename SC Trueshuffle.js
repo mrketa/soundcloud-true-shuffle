@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.1
+// @version      6.4.2
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -1697,10 +1697,18 @@ function resumeCrossfadeSchedule() {
     schedule.startTime = startTime - progress * schedule.duration;
     schedule.endTime = startTime + remaining;
   }
+  const wallNow = Date.now();
   schedule.lastClockValue = now;
-  schedule.lastClockAdvanceAt = Date.now();
+  schedule.lastClockAdvanceAt = wallNow;
   schedule.lastIncomingTime = Number(state._decks[schedule.incomingIndex]?.currentTime) || 0;
-  schedule.lastIncomingAdvanceAt = Date.now();
+  schedule.lastIncomingAdvanceAt = wallNow;
+  if (Number.isFinite(schedule.lastClockAdvanceMono) && typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    const monoNow = performance.now();
+    schedule.lastClockAdvanceMono = monoNow;
+    schedule.lastIncomingAdvanceMono = monoNow;
+    schedule.lastSettleSampleMono = monoNow;
+    schedule.clockJumpForgivenCount = 0;
+  }
   const plan = crossfadeAutomationPlan(schedule.curve);
   delete schedule.pausedMediaTimes;
   if (progress > 0) {
@@ -1943,6 +1951,12 @@ function seekTo(ratio) {
     if (schedule && state._decks?.[schedule.incomingIndex] === deck) {
       schedule.lastIncomingTime = time;
       schedule.lastIncomingAdvanceAt = Date.now();
+      if (Number.isFinite(schedule.lastIncomingAdvanceMono) && typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        const monoNow = performance.now();
+        schedule.lastIncomingAdvanceMono = monoNow;
+        schedule.lastSettleSampleMono = monoNow;
+        schedule.clockJumpForgivenCount = 0;
+      }
       if (Number.isFinite(deck.duration) && deck.duration - time < 0.25 && typeof settleScheduledCrossfade === 'function') {
         settleScheduledCrossfade();
       }
@@ -14813,11 +14827,15 @@ function waitForCrossfadeSchedule(schedule, token) {
   const epoch = state._playbackEpoch;
   const signal = state._playbackAbort.signal;
   const context = state._audioContext;
+  const useMono = Number.isFinite(schedule.createdAtMono) && typeof performance !== 'undefined' && typeof performance.now === 'function';
+  const readNow = () => (useMono ? performance.now() : Date.now());
   return new Promise(resolve => {
     let settled = false;
     let timer;
     let lastClockValue = Number(context?.currentTime) || 0;
-    let lastClockAdvanceAt = Date.now();
+    let lastClockAdvanceAt = readNow();
+    let lastPollAt = lastClockAdvanceAt;
+    let jumpForgivenCount = 0;
     const finish = completed => {
       if (settled) return;
       settled = true;
@@ -14872,16 +14890,24 @@ function waitForCrossfadeSchedule(schedule, token) {
         }
       }
       schedule.ensureIncomingBuffer?.();
+      const pollNow = readNow();
+      const pollGap = useMono ? Math.max(0, pollNow - lastPollAt) : 0;
+      lastPollAt = pollNow;
       if (state._userPaused || state._crossfadePausedByUser) {
         lastClockValue = clockValue;
-        lastClockAdvanceAt = Date.now();
+        lastClockAdvanceAt = pollNow;
+        jumpForgivenCount = 0;
       } else if (clockValue >= schedule.endTime) {
         finish(true);
         return;
       } else if (clockValue > lastClockValue + 0.005) {
         lastClockValue = clockValue;
-        lastClockAdvanceAt = Date.now();
-      } else if (Date.now() - lastClockAdvanceAt >= 2500) {
+        lastClockAdvanceAt = pollNow;
+        jumpForgivenCount = 0;
+      } else if (useMono && pollGap >= 1500 && jumpForgivenCount < 1) {
+        jumpForgivenCount++;
+        lastClockAdvanceAt = pollNow;
+      } else if (pollNow - lastClockAdvanceAt >= 2500) {
         recordPlaybackDiagnostic('crossfade-clock-stall', {
           attemptId: schedule.attemptId,
           reason: 'audio-context-clock-stalled',
@@ -14911,20 +14937,32 @@ function settleScheduledCrossfade() {
     schedule.resolve(false);
     return;
   }
-  const now = Date.now();
+  const wallNow = Date.now();
+  const useMono = Number.isFinite(schedule.lastClockAdvanceMono) && Number.isFinite(schedule.lastIncomingAdvanceMono)
+    && typeof performance !== 'undefined' && typeof performance.now === 'function';
+  const sampleNow = useMono ? performance.now() : wallNow;
   const clockValue = Number(state._audioContext?.currentTime) || 0;
   const incoming = state._decks[schedule.incomingIndex];
   const incomingTime = Number(incoming?.currentTime) || 0;
 
   if (state._userPaused || state._crossfadePausedByUser) {
     schedule.lastClockValue = clockValue;
-    schedule.lastClockAdvanceAt = now;
+    schedule.lastClockAdvanceAt = wallNow;
     schedule.lastIncomingTime = incomingTime;
-    schedule.lastIncomingAdvanceAt = now;
+    schedule.lastIncomingAdvanceAt = wallNow;
+    if (useMono) {
+      schedule.lastClockAdvanceMono = sampleNow;
+      schedule.lastIncomingAdvanceMono = sampleNow;
+      schedule.lastSettleSampleMono = sampleNow;
+      schedule.clockJumpForgivenCount = 0;
+    }
     return;
   }
 
-  if (incoming?.paused && !incoming.ended && now - (schedule.createdAt ?? now) >= 350) {
+  const createdElapsed = useMono && Number.isFinite(schedule.createdAtMono)
+    ? Math.max(0, sampleNow - schedule.createdAtMono)
+    : wallNow - (schedule.createdAt ?? wallNow);
+  if (incoming?.paused && !incoming.ended && createdElapsed >= 350) {
     if (!schedule.faultRecorded) {
       schedule.faultRecorded = true;
       recordPlaybackDiagnostic('crossfade-deck-paused', {
@@ -14952,17 +14990,40 @@ function settleScheduledCrossfade() {
     return;
   }
 
-  if (clockValue > (schedule.lastClockValue ?? clockValue) + 0.005) {
+  const sampleGap = useMono && Number.isFinite(schedule.lastSettleSampleMono)
+    ? Math.max(0, sampleNow - schedule.lastSettleSampleMono)
+    : 0;
+  if (useMono) schedule.lastSettleSampleMono = sampleNow;
+
+  const clockAdvanced = clockValue > (schedule.lastClockValue ?? clockValue) + 0.005;
+  if (clockAdvanced) {
     schedule.lastClockValue = clockValue;
-    schedule.lastClockAdvanceAt = now;
+    schedule.lastClockAdvanceAt = wallNow;
+    if (useMono) schedule.lastClockAdvanceMono = sampleNow;
   }
-  if (incomingTime > (schedule.lastIncomingTime ?? incomingTime) + 0.02) {
+  const mediaAdvanced = incomingTime > (schedule.lastIncomingTime ?? incomingTime) + 0.02;
+  if (mediaAdvanced) {
     schedule.lastIncomingTime = incomingTime;
-    schedule.lastIncomingAdvanceAt = now;
+    schedule.lastIncomingAdvanceAt = wallNow;
+    if (useMono) schedule.lastIncomingAdvanceMono = sampleNow;
+  }
+  if (clockAdvanced || mediaAdvanced) {
+    schedule.clockJumpForgivenCount = 0;
+  } else if (useMono && sampleGap >= 1500 && (schedule.clockJumpForgivenCount || 0) < 1) {
+    schedule.clockJumpForgivenCount = (schedule.clockJumpForgivenCount || 0) + 1;
+    schedule.lastClockAdvanceAt = wallNow;
+    schedule.lastIncomingAdvanceAt = wallNow;
+    schedule.lastClockAdvanceMono = sampleNow;
+    schedule.lastIncomingAdvanceMono = sampleNow;
+    return;
   }
 
-  const clockStalledFor = now - (schedule.lastClockAdvanceAt ?? schedule.createdAt ?? now);
-  const mediaStalledFor = now - (schedule.lastIncomingAdvanceAt ?? schedule.createdAt ?? now);
+  const clockStalledFor = useMono
+    ? sampleNow - schedule.lastClockAdvanceMono
+    : wallNow - (schedule.lastClockAdvanceAt ?? schedule.createdAt ?? wallNow);
+  const mediaStalledFor = useMono
+    ? sampleNow - schedule.lastIncomingAdvanceMono
+    : wallNow - (schedule.lastIncomingAdvanceAt ?? schedule.createdAt ?? wallNow);
   if (clockStalledFor >= 2500 && mediaStalledFor >= 2500) {
     if (!schedule.faultRecorded) {
       schedule.faultRecorded = true;
@@ -15248,12 +15309,22 @@ async function animateDeckCrossfade(outgoing, incoming, seconds, token, diagnost
           && outBassDur >= 25 && inBassDur >= 25
           && outGraph?.djBassFilter && inGraph?.djBassFilter);
         const bassCross = useBassSwap ? resolveDjBassSwapCrossover(curveSnapshot) : 0.5;
+        const wallNow = Date.now();
+        const monoNow = typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now() : null;
         schedule = {
           token, attemptId: diagnosticTrace?.attemptId, outgoingIndex, incomingIndex, curve: curveSnapshot,
           bassSwap: useBassSwap, bassCross,
-          startTime, duration: timing.duration, endTime, createdAt: Date.now(),
-          lastClockValue: context.currentTime, lastClockAdvanceAt: Date.now(),
-          lastIncomingTime: Number(incoming.currentTime) || 0, lastIncomingAdvanceAt: Date.now(),
+          startTime, duration: timing.duration, endTime, createdAt: wallNow,
+          lastClockValue: context.currentTime, lastClockAdvanceAt: wallNow,
+          lastIncomingTime: Number(incoming.currentTime) || 0, lastIncomingAdvanceAt: wallNow,
+          ...(Number.isFinite(monoNow) ? {
+            createdAtMono: monoNow,
+            lastClockAdvanceMono: monoNow,
+            lastIncomingAdvanceMono: monoNow,
+            lastSettleSampleMono: monoNow,
+            clockJumpForgivenCount: 0,
+          } : {}),
           faultRecorded: false, ensureIncomingBuffer,
         };
         state._crossfadeSchedule = schedule;

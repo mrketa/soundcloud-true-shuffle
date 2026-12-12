@@ -1,5 +1,9 @@
 # Changelog
 
+## v6.4.2 - 2026-12-12
+
+- Switch active crossfade stall detection in `settleScheduledCrossfade` and `waitForCrossfadeSchedule` to monotonic `performance.now()` timestamps (`createdAtMono` / `lastClockAdvanceMono` / `lastIncomingAdvanceMono`) and forgive a single `>= 1500 ms` VM/GC wake-up gap before faulting, preventing false `crossfade-clock-stall` reports from wall-clock NTP steps or brief single-tick VM pauses after multi-week playback while preserving genuine stall recovery.
+
 ## v6.4.1 - 2026-11-29
 
 - Fix a deferred HLS preflight stall after short bumpers during long-running Firefox sessions: set `autoStartLoad: false` while a `startFragPrefetch: false` preflight is detached during an active entry crossfade, then re-enable `autoStartLoad` and call `startLoad(-1)` synchronously on `MEDIA_ATTACHED` so Fragment 0 begins loading immediately instead of waiting on a throttled or delayed main-thread `hls.js` interval tick.
