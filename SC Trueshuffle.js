@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.3
+// @version      6.4.4-beta.1
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -18114,12 +18114,58 @@ function isSoundCloudTrackUrl(url) {
 function readSoundCloudOAuthToken() {
   try {
     const rawCookie = typeof document?.cookie === 'string' ? document.cookie : '';
-    const match = rawCookie.match(/(?:^|;\s*)oauth_token=([^;]+)/);
-    if (!match) return '';
-    const raw = match[1].trim();
-    try { return decodeURIComponent(raw); } catch (_) { return raw; }
+    if (!rawCookie) return '';
+    let latest = '';
+    for (const pair of rawCookie.split(/\s*;\s*/)) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      if (eq === -1) continue;
+      if (pair.slice(0, eq).trim() !== 'oauth_token') continue;
+      let raw = pair.slice(eq + 1).trim();
+      const quoted = raw.match(/^"(.*)"$/);
+      if (quoted) raw = quoted[1].trim();
+      if (!raw) continue;
+      let decoded = raw;
+      try { decoded = decodeURIComponent(raw); } catch (_) {}
+      decoded = decoded.trim();
+      if (decoded) latest = decoded;
+    }
+    return latest;
   } catch (_) {
     return '';
+  }
+}
+
+function readSoundCloudOAuthTokens() {
+  try {
+    const rawCookie = typeof document?.cookie === 'string' ? document.cookie : '';
+    if (!rawCookie) return [];
+    const found = [];
+    for (const pair of rawCookie.split(/\s*;\s*/)) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      if (eq === -1) continue;
+      if (pair.slice(0, eq).trim() !== 'oauth_token') continue;
+      let raw = pair.slice(eq + 1).trim();
+      const quoted = raw.match(/^"(.*)"$/);
+      if (quoted) raw = quoted[1].trim();
+      if (!raw) continue;
+      let decoded = raw;
+      try { decoded = decodeURIComponent(raw); } catch (_) {}
+      decoded = decoded.trim();
+      if (decoded) found.push(decoded);
+    }
+    const ordered = [];
+    const seen = new Set();
+    for (let i = found.length - 1; i >= 0; i--) {
+      const tok = found[i];
+      if (seen.has(tok)) continue;
+      seen.add(tok);
+      ordered.push(tok);
+    }
+    return ordered;
+  } catch (_) {
+    return [];
   }
 }
 
@@ -19765,6 +19811,127 @@ async function readResponseJsonSafe(response) {
   return null;
 }
 
+function extractSoundCloudJwtClientId(token) {
+  try {
+    if (typeof token !== 'string') return '';
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[1]) return '';
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + '='.repeat(padLen);
+    let jsonText = '';
+    if (typeof atob === 'function') {
+      const bin = atob(padded);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      jsonText = typeof TextDecoder === 'function' ? new TextDecoder().decode(bytes) : bin;
+    } else if (typeof Buffer === 'function') {
+      jsonText = Buffer.from(padded, 'base64').toString('utf8');
+    } else {
+      return '';
+    }
+    const payload = JSON.parse(jsonText);
+    const rawCid = typeof payload?.client_id === 'string'
+      ? payload.client_id
+      : (typeof payload?.clientId === 'string' ? payload.clientId : '');
+    const cid = rawCid.trim();
+    return /^[A-Za-z0-9_-]{8,64}$/.test(cid) ? cid : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function soundCloudPageFetch(url, init = {}, requestSignal = null) {
+  const host = typeof pageWindow !== 'undefined' ? pageWindow
+    : (typeof window !== 'undefined' ? window : null);
+  const realm = host?.wrappedJSObject || host;
+  const usePageFetch = Boolean(realm && typeof realm.fetch === 'function');
+  const isCrossRealm = Boolean(
+    usePageFetch && typeof cloneInto === 'function'
+    && (typeof window === 'undefined' || realm !== window),
+  );
+  const plainHeaders = init?.headers && typeof init.headers === 'object'
+    ? { ...init.headers }
+    : {};
+  const plainInit = {
+    method: init?.method || 'GET',
+    credentials: init?.credentials || 'omit',
+    headers: plainHeaders,
+    ...(init?.body !== undefined ? { body: init.body } : {}),
+  };
+  if (isCrossRealm) {
+    // AbortSignal cannot cross Firefox Xray; tags.js also deletes init.signal and throws Permission denied.
+    const clonedInit = cloneInto(plainInit, realm);
+    return realm.fetch.call(realm, url, clonedInit);
+  }
+  if (requestSignal) plainInit.signal = requestSignal;
+  if (usePageFetch) {
+    return realm.fetch.call(realm, url, plainInit);
+  }
+  return fetch(url, plainInit);
+}
+
+async function refreshSoundCloudOAuthToken(signal = null) {
+  if (typeof location === 'undefined' || location?.origin !== 'https://soundcloud.com') {
+    return { ok: false, status: 0, token: '' };
+  }
+  const endpoint = new URL('/n/api/refresh-token', 'https://soundcloud.com');
+  if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'soundcloud.com'
+      || endpoint.username || endpoint.password || endpoint.port) {
+    return { ok: false, status: 0, token: '' };
+  }
+  const doPost = requestSignal => {
+    const reqInit = {
+      method: 'POST',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    };
+    return typeof soundCloudPageFetch === 'function'
+      ? soundCloudPageFetch(endpoint.href, reqInit, requestSignal)
+      : fetch(endpoint.href, requestSignal ? { ...reqInit, signal: requestSignal } : reqInit);
+  };
+  try {
+    const res = typeof withDeadline === 'function'
+      ? await withDeadline(doPost, 10000, signal)
+      : await doPost(signal);
+    const token = typeof readSoundCloudOAuthToken === 'function' ? readSoundCloudOAuthToken() : '';
+    return { ok: Boolean(res?.ok), status: Number(res?.status) || 0, token };
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) throw error;
+    return { ok: false, status: 0, token: '' };
+  }
+}
+
+function isSoundCloudChallengeResponse(response, data) {
+  if (response?.status !== 403) return false;
+  const ddHeader = typeof response?.headers?.get === 'function'
+    ? response.headers.get('x-dd-b')
+    : (response?.headers?.['x-dd-b'] || response?.headers?.['X-DD-B'] || '');
+  if (ddHeader) return true;
+  return typeof data?.url === 'string' && /(?:captcha-delivery|datadome)/i.test(data.url);
+}
+
+function soundCloudAppQueryMeta() {
+  const host = typeof pageWindow !== 'undefined' ? pageWindow
+    : (typeof window !== 'undefined' ? window : null);
+  const realm = host?.wrappedJSObject || host;
+  let rawVersion = '';
+  try { rawVersion = realm?.__sc_version; } catch (_) {}
+  if ((rawVersion === undefined || rawVersion === null || rawVersion === '') && host && host !== realm) {
+    try { rawVersion = host.__sc_version; } catch (_) {}
+  }
+  const versionText = (typeof rawVersion === 'string' || typeof rawVersion === 'number')
+    ? String(rawVersion).trim()
+    : '';
+  const appVersion = /^[A-Za-z0-9._-]{1,32}$/.test(versionText) ? versionText : '';
+  let rawLang = '';
+  try {
+    rawLang = typeof document !== 'undefined' ? String(document?.documentElement?.lang || '').trim() : '';
+  } catch (_) {}
+  const appLocale = /^[a-z]{2}(?:-[a-z0-9]{2,8})?$/i.test(rawLang) ? rawLang.toLowerCase() : 'en';
+  return { appVersion, appLocale };
+}
+
 async function saveQueueAsSoundCloudPlaylist({
   title,
   sharing = 'private',
@@ -19772,8 +19939,13 @@ async function saveQueueAsSoundCloudPlaylist({
   deduplicate = true,
   signal = null,
 } = {}) {
-  const oauthToken = typeof readSoundCloudOAuthToken === 'function' ? readSoundCloudOAuthToken() : '';
-  if (!oauthToken) {
+  const oauthCandidates = typeof readSoundCloudOAuthTokens === 'function'
+    ? readSoundCloudOAuthTokens()
+    : (typeof readSoundCloudOAuthToken === 'function' && readSoundCloudOAuthToken()
+      ? [readSoundCloudOAuthToken()]
+      : []);
+  let activeOAuthToken = oauthCandidates[0] || '';
+  if (!activeOAuthToken) {
     return {
       ok: false,
       reason: 'auth-missing',
@@ -19972,11 +20144,24 @@ async function saveQueueAsSoundCloudPlaylist({
       },
     });
 
+    const { appVersion, appLocale } = typeof soundCloudAppQueryMeta === 'function'
+      ? soundCloudAppQueryMeta()
+      : { appVersion: '', appLocale: 'en' };
+    const triedTokens = new Set([activeOAuthToken]);
+    const lastTriedClientId = clientId;
+    let clientIdRefreshed = false;
+    let oauthRefreshed = false;
     let response = null;
     let data = null;
-    for (let attempt = 0; attempt < 2 && clientId && !signal?.aborted; attempt++) {
+
+    for (let attempt = 0; attempt < 4 && (clientId || lastTriedClientId) && !signal?.aborted; attempt++) {
+      const requestClientId = clientId || lastTriedClientId;
       const endpoint = new URL('https://api-v2.soundcloud.com/playlists');
-      endpoint.searchParams.set('client_id', clientId);
+      endpoint.searchParams.set('client_id', requestClientId);
+      if (appVersion) {
+        endpoint.searchParams.set('app_version', appVersion);
+        endpoint.searchParams.set('app_locale', appLocale || 'en');
+      }
       if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'api-v2.soundcloud.com'
           || endpoint.username || endpoint.password || endpoint.port) {
         return {
@@ -19985,29 +20170,85 @@ async function saveQueueAsSoundCloudPlaylist({
           error: 'Refused to send SoundCloud credentials to an untrusted endpoint.',
         };
       }
-      const doPost = requestSignal => fetch(endpoint.href, {
-        method: 'POST',
-        credentials: 'omit',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          Authorization: `OAuth ${oauthToken}`,
-        },
-        body: payloadBody,
-        signal: requestSignal || undefined,
-      });
+      const doPost = requestSignal => {
+        const reqInit = {
+          method: 'POST',
+          credentials: 'omit',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Authorization: `OAuth ${activeOAuthToken}`,
+          },
+          body: payloadBody,
+        };
+        return typeof soundCloudPageFetch === 'function'
+          ? soundCloudPageFetch(endpoint.href, reqInit, requestSignal)
+          : fetch(endpoint.href, requestSignal ? { ...reqInit, signal: requestSignal } : reqInit);
+      };
       response = typeof withDeadline === 'function'
         ? await withDeadline(doPost, 15000, signal)
         : await doPost(signal);
       if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
       data = await readResponseJsonSafe(response);
-      if ((response.status === 401 || response.status === 403) && attempt === 0) {
-        const failedClientId = clientId;
+      if (response.ok) break;
+
+      const challengeBlocked = typeof isSoundCloudChallengeResponse === 'function'
+        && isSoundCloudChallengeResponse(response, data);
+      if (challengeBlocked) break;
+
+      if (response.status === 401) {
+        if (!clientIdRefreshed) {
+          clientIdRefreshed = true;
+          const failedClientId = requestClientId;
+          let nextClientId = await refreshClientId(failedClientId);
+          if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+          if (!nextClientId || nextClientId === failedClientId) {
+            const jwtCid = typeof extractSoundCloudJwtClientId === 'function'
+              ? extractSoundCloudJwtClientId(activeOAuthToken)
+              : '';
+            if (jwtCid && !rejectedClients.has(jwtCid)) nextClientId = jwtCid;
+          }
+          if (nextClientId && nextClientId !== failedClientId) {
+            clientId = nextClientId;
+            continue;
+          }
+          clientId = failedClientId;
+        }
+        const altToken = oauthCandidates.find(tok => tok && !triedTokens.has(tok));
+        if (altToken) {
+          triedTokens.add(altToken);
+          activeOAuthToken = altToken;
+          continue;
+        }
+        if (!oauthRefreshed) {
+          oauthRefreshed = true;
+          const refreshed = typeof refreshSoundCloudOAuthToken === 'function'
+            ? await refreshSoundCloudOAuthToken(signal)
+            : null;
+          if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+          if (refreshed?.token && (!triedTokens.has(refreshed.token) || refreshed.ok)) {
+            triedTokens.add(refreshed.token);
+            activeOAuthToken = refreshed.token;
+            if (!clientId && typeof extractSoundCloudJwtClientId === 'function') {
+              const jwtCid = extractSoundCloudJwtClientId(activeOAuthToken);
+              if (jwtCid && !rejectedClients.has(jwtCid)) clientId = jwtCid;
+            }
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (response.status === 403 && !clientIdRefreshed) {
+        clientIdRefreshed = true;
+        const failedClientId = requestClientId;
         const refreshed = await refreshClientId(failedClientId);
-        if (refreshed && refreshed !== failedClientId && !signal?.aborted) {
+        if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+        if (refreshed && refreshed !== failedClientId) {
           clientId = refreshed;
           continue;
         }
+        clientId = failedClientId;
       }
       break;
     }
@@ -20022,12 +20263,32 @@ async function saveQueueAsSoundCloudPlaylist({
 
     if (!response.ok) {
       const detail = extractSoundCloudPlaylistErrorDetail(data);
-      if (response.status === 401 || response.status === 403) {
+      if (typeof isSoundCloudChallengeResponse === 'function' && isSoundCloudChallengeResponse(response, data)) {
+        return {
+          ok: false,
+          reason: 'challenge-required',
+          status: response.status,
+          error: 'SoundCloud requested a security verification check (HTTP 403). Create a playlist or refresh SoundCloud once, then try again.',
+        };
+      }
+      if (response.status === 401) {
         return {
           ok: false,
           reason: 'auth-rejected',
-          status: response.status,
-          error: 'SoundCloud sign-in expired or unauthorized. Refresh SoundCloud and try again.',
+          status: 401,
+          error: detail
+            ? `SoundCloud sign-in expired or unauthorized (${detail}). Refresh SoundCloud and try again.`
+            : 'SoundCloud sign-in expired or unauthorized (HTTP 401). Refresh SoundCloud and try again.',
+        };
+      }
+      if (response.status === 403) {
+        return {
+          ok: false,
+          reason: 'auth-rejected',
+          status: 403,
+          error: detail
+            ? `SoundCloud rejected saving this playlist (HTTP 403: ${detail}).`
+            : 'SoundCloud rejected saving this playlist (HTTP 403). Refresh SoundCloud and try again.',
         };
       }
       if (response.status === 422 && data && data.tracks !== undefined) {
