@@ -1403,7 +1403,7 @@ function installNativePlaybackGuard() {
       });
       return;
     }
-    if (target?.closest?.('#tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast')) {
+    if (target?.closest?.('#tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, #tss-save-playlist-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast')) {
       state._lastNativePlayIntentAt = 0;
       state._lastNativePlayIntentUrl = '';
       return;
@@ -1467,7 +1467,7 @@ function installNativePlaybackGuard() {
     const isPlayShortcut = event.code === 'Space' || event.key === ' ' || event.key === 'MediaPlayPause' || event.key === 'MediaPlay';
     if (!isPlayShortcut) return;
     const target = typeof event.target?.closest === 'function' ? event.target : event.target?.parentElement;
-    if (target?.closest?.('input, textarea, select, [contenteditable="true"], #tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast')) return;
+    if (target?.closest?.('input, textarea, select, [contenteditable="true"], #tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, #tss-save-playlist-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast')) return;
     state._nativePlayUnlocked = true;
     state._lastNativePlayIntentAt = Date.now();
     state._lastNativePlayIntentUrl = typeof location !== 'undefined' ? String(location?.href || '').split(/[?#]/)[0] : '';
@@ -2211,70 +2211,116 @@ function getMeta(el) {
 
 const LIVE_SYNC_INTERVAL_MS = 10_000;
 
-function playlistSnapshotFromHtml(html, sourcePage = '') {
-  const rawHtml = String(html || '');
-  const match = rawHtml.match(/window\.__sc_hydration\s*=\s*(\[[\s\S]*?\])\s*;\s*<\/script\s*>/);
-  let entries = null;
+function playlistSnapshotFromHtml(html, sourcePage = '', options = {}) {
   try {
-    if (match) {
-      const hydration = JSON.parse(match[1]);
-      if (!Array.isArray(hydration)) return null;
-      entries = hydration.filter(item => item?.hydratable === 'playlist' && item?.data?.kind === 'playlist');
-    } else {
-      const jsonScripts = rawHtml.matchAll(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script\s*>/gi);
-      const found = [];
-      for (const scriptMatch of jsonScripts) {
-        const body = String(scriptMatch[1] || '').trim();
-        if (!body || body.length > 8_000_000) continue;
-        let root;
-        try { root = JSON.parse(body); } catch (_) { continue; }
-        const seen = typeof WeakSet === 'function' ? new WeakSet() : null;
-        const stack = [root];
-        let visited = 0;
-        while (stack.length && visited < 20000) {
-          const node = stack.pop();
-          if (!node || typeof node !== 'object') continue;
-          if (seen) {
-            if (seen.has(node)) continue;
-            seen.add(node);
-          }
-          visited++;
-          if (node.hydratable === 'playlist' && node.data?.kind === 'playlist' && Array.isArray(node.data?.tracks)) {
+    const isPlaylistKind = kind => kind === 'playlist' || kind === 'system-playlist';
+    const isPlaylistHydratable = value => value === 'playlist' || value === 'systemPlaylist';
+    const collectEntries = (roots, found) => {
+      const seen = typeof WeakSet === 'function' ? new WeakSet() : null;
+      const stack = Array.isArray(roots) ? [...roots].reverse() : [roots];
+      let visited = 0;
+      while (stack.length && visited < 20000) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (seen) {
+          if (seen.has(node)) continue;
+          seen.add(node);
+        }
+        visited++;
+        if (isPlaylistHydratable(node.hydratable) && node.data && typeof node.data === 'object') {
+          if (isPlaylistKind(node.data.kind) || (node.hydratable === 'systemPlaylist' && Array.isArray(node.data.tracks))) {
             found.push(node);
             continue;
           }
-          if (node.kind === 'playlist' && Array.isArray(node.tracks)) {
-            found.push({ hydratable: 'playlist', data: node });
-            continue;
-          }
-          const values = Array.isArray(node) ? node : Object.values(node);
-          for (let i = values.length - 1; i >= 0; i--) {
-            if (values[i] && typeof values[i] === 'object') stack.push(values[i]);
-          }
+        }
+        if (isPlaylistKind(node.kind) && Array.isArray(node.tracks)) {
+          found.push({
+            hydratable: node.kind === 'system-playlist' ? 'systemPlaylist' : 'playlist',
+            data: node,
+          });
+          continue;
+        }
+        const values = Array.isArray(node) ? node : Object.values(node);
+        for (let i = values.length - 1; i >= 0; i--) {
+          if (values[i] && typeof values[i] === 'object') stack.push(values[i]);
         }
       }
-      if (!found.length) return null;
-      entries = found;
+    };
+
+    const entries = [];
+    if (Array.isArray(html)) {
+      collectEntries(html, entries);
+    } else {
+      const rawHtml = String(html || '');
+      const match = rawHtml.match(/window\.__sc_hydration\s*=\s*(\[[\s\S]*?\])\s*;?\s*<\/script\s*>/);
+      if (match) {
+        const hydration = JSON.parse(match[1]);
+        if (!Array.isArray(hydration)) return null;
+        collectEntries(hydration, entries);
+      }
+      if (!entries.length) {
+        const jsonScripts = rawHtml.matchAll(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script\s*>/gi);
+        for (const scriptMatch of jsonScripts) {
+          const body = String(scriptMatch[1] || '').trim();
+          if (!body || body.length > 8_000_000) continue;
+          let root;
+          try { root = JSON.parse(body); } catch (_) { continue; }
+          collectEntries(root, entries);
+        }
+      }
     }
-    const wanted = normalizeTrackUrl(sourcePage);
+    if (!entries.length) return null;
+
+    const canonicalUrl = raw => normalizeTrackUrl(raw).replace(/%3a/gi, ':').toLowerCase();
+    const wanted = canonicalUrl(sourcePage);
     const wantedBase = wanted.replace(/\/s-[a-z0-9_-]+$/i, '');
+    const discoverMatch = wanted.match(/\/discover\/sets\/([^/?#]+)$/i);
+    const wantedSystemUrn = discoverMatch ? `soundcloud:system-playlists:${discoverMatch[1]}` : '';
     const matching = wanted ? entries.filter(item => {
-      const candidate = normalizeTrackUrl(item.data.permalink_url || item.data.permalinkUrl);
-      const candidateBase = candidate.replace(/\/s-[a-z0-9_-]+$/i, '');
-      return Boolean(candidate && (candidate === wanted || candidateBase === wantedBase));
+      const candidate = canonicalUrl(item.data.permalink_url || item.data.permalinkUrl);
+      if (candidate) {
+        const candidateBase = candidate.replace(/\/s-[a-z0-9_-]+$/i, '');
+        return candidate === wanted || candidateBase === wantedBase;
+      }
+      if (wantedSystemUrn) {
+        const candidateUrn = String(item.data.urn || item.data.id || '').trim().replace(/%3a/gi, ':').toLowerCase();
+        return Boolean(candidateUrn && candidateUrn === wantedSystemUrn);
+      }
+      return false;
     }) : [];
-    const entry = matching.length === 1 ? matching[0]
-      : matching.length ? null
-        : entries.length === 1 && (!wanted || !normalizeTrackUrl(entries[0].data.permalink_url || entries[0].data.permalinkUrl)) ? entries[0] : null;
+    const pickMatchingEntry = matches => {
+      if (matches.length === 1) return matches[0];
+      if (!matches.length) return null;
+      const ids = new Set(matches
+        .map(item => String(item.data?.id || item.data?.urn || '').trim().toLowerCase())
+        .filter(Boolean));
+      if (ids.size > 1) return null;
+      return matches.reduce((best, item) => {
+        const bestTracks = Array.isArray(best?.data?.tracks) ? best.data.tracks.length : -1;
+        const itemTracks = Array.isArray(item?.data?.tracks) ? item.data.tracks.length : -1;
+        return itemTracks > bestTracks ? item : best;
+      }, matches[0]);
+    };
+    const allowUnkeyedSingle = !options?.requirePermalinkMatch
+      && entries.length === 1
+      && (!wanted || !canonicalUrl(entries[0].data.permalink_url || entries[0].data.permalinkUrl));
+    const entry = pickMatchingEntry(matching) || (matching.length ? null : (allowUnkeyedSingle ? entries[0] : null));
     if (!Array.isArray(entry?.data?.tracks)) return null;
     const rawTracks = entry.data.tracks;
     const tracks = rawTracks.filter(track => soundCloudInteger(track?.id, 1) !== null);
-    const trackCount = soundCloudInteger(entry.data.track_count ?? entry.data.trackCount);
+    const rawCount = entry.data.track_count ?? entry.data.trackCount;
+    const trackCount = soundCloudInteger(rawCount);
+    const isSystemEntry = entry.hydratable === 'systemPlaylist' || entry.data.kind === 'system-playlist';
     if (!tracks.length && !(trackCount === 0 && rawTracks.length === 0)) return null;
+    const rawId = entry.data.id || entry.data.urn || null;
+    const playlistId = typeof rawId === 'string' ? (rawId.trim() || null) : (rawId || null);
+    const complete = trackCount !== null
+      ? (rawTracks.length === tracks.length && tracks.length === trackCount)
+      : Boolean(isSystemEntry && rawCount == null && tracks.length > 0 && rawTracks.length === tracks.length);
     return {
-      id: entry.data.id || null,
-      trackCount,
-      complete: trackCount !== null && rawTracks.length === tracks.length && tracks.length === trackCount,
+      id: playlistId,
+      trackCount: trackCount !== null ? trackCount : (complete ? tracks.length : null),
+      complete,
       tracks,
     };
   } catch (_) {
@@ -2498,6 +2544,7 @@ const SVG = {
   list:    `<svg viewBox="0 0 16 16" fill="currentColor" style="display:block;width:13px;height:13px;flex-shrink:0"><rect x="1" y="2.5" width="14" height="1.5" rx="0.75"/><rect x="1" y="7.25" width="14" height="1.5" rx="0.75"/><rect x="1" y="12" width="14" height="1.5" rx="0.75"/></svg>`,
   more:    `<svg viewBox="0 0 16 16" fill="currentColor" style="display:block;width:13px;height:13px;flex-shrink:0"><circle cx="3" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="13" cy="8" r="1.25"/></svg>`,
   plus:    `<svg viewBox="0 0 16 16" fill="currentColor" style="display:block;width:12px;height:12px;flex-shrink:0"><path d="M8 3a1 1 0 011 1v3h3a1 1 0 110 2H9v3a1 1 0 11-2 0V9H4a1 1 0 110-2h3V4a1 1 0 011-1z"/></svg>`,
+  save:    `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;width:13px;height:13px;flex-shrink:0"><path d="M3 2.5h7.8L13.5 5.2V13a1 1 0 01-1 1h-9a1 1 0 01-1-1V3.5a1 1 0 011-1z"/><path d="M5.25 2.5v3.25h4.5V2.5M5.25 14V9.5h5.5V14"/></svg>`,
   search:  `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" style="display:block;width:13px;height:13px;flex-shrink:0"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>`,
   volume:  `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="display:block;width:13px;height:13px;flex-shrink:0"><path d="M2 6h3l3-2.5v9L5 10H2z"/><path d="M11 5.5a4 4 0 010 5"/><path d="M13 3.5a7 7 0 010 9"/></svg>`,
   heart:   `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" style="display:block;width:14px;height:14px;flex-shrink:0"><path d="M8 13.6S2.2 10.2 2.2 5.8A3.1 3.1 0 018 4.25 3.1 3.1 0 0113.8 5.8C13.8 10.2 8 13.6 8 13.6z"/></svg>`,
@@ -3350,7 +3397,7 @@ function normalizeTrackUrl(url) {
   try {
     const parsed = new URL(url, location.origin);
     return /^https?:$/.test(parsed.protocol)
-      ? `${parsed.origin}${parsed.pathname}`.replace(/\/$/, '').toLowerCase() : '';
+      ? `${parsed.origin}${parsed.pathname}`.replace(/%3a/gi, ':').replace(/\/$/, '').toLowerCase() : '';
   } catch (_) { return ''; }
 }
 
@@ -10006,7 +10053,7 @@ function boundSoundCloudRow(ti) {
   if (meta?.isDjDiscovery && !bound && normalizeTrackUrl(location.href) !== wanted) return null;
   for (const link of document.querySelectorAll('a[href]')) {
     if (normalizeTrackUrl(link.href) !== wanted) continue;
-    const row = link.closest('.trackList__item, .soundList__item, li.sc-list-item, .sound')
+    const row = link.closest('.trackList__item, .soundList__item, .systemPlaylistTrackList__item, .compactTrackList__item, li.sc-list-item, .sound')
       || link.closest?.('[role="listitem"], article, li');
     if (!matches(row)) continue;
     state.els[ti] = row;
@@ -16668,8 +16715,11 @@ function isLikedTracksPage(url = location.href) {
 }
 
 function currentPageTrackElements() {
+  const ownedSelector = typeof TSS_OWNED_MUTATION_SELECTOR === 'string'
+    ? `${TSS_OWNED_MUTATION_SELECTOR}, header, nav, footer, .playControls`
+    : '#tss-hub, #tss-sidebar, header, nav, footer, .playControls';
   const elements = [
-    ...document.querySelectorAll('.trackList__item, .soundList__item, li.sc-list-item, .badgeList__item'),
+    ...document.querySelectorAll('.trackList__item, .soundList__item, .systemPlaylistTrackList__item, .compactTrackList__item, li.sc-list-item, .badgeList__item'),
   ];
 
   // Likes cards lack a stable list-item class; locate them by action controls.
@@ -16680,22 +16730,17 @@ function currentPageTrackElements() {
     }
   }
 
-  if (elements.length === 0) {
-    const ownedSelector = typeof TSS_OWNED_MUTATION_SELECTOR === 'string'
-      ? `${TSS_OWNED_MUTATION_SELECTOR}, header, nav, footer, .playControls`
-      : '#tss-hub, #tss-sidebar, header, nav, footer, .playControls';
-    for (const candidate of document.querySelectorAll('main [role="listitem"], main article, [role="list"] > [role="listitem"]')) {
-      if (candidate.closest?.(ownedSelector)) continue;
-      if (candidate.querySelector?.('[role="listitem"], article')) continue;
-      if (getLink(candidate)) elements.push(candidate);
-    }
-  }
-
   const seen = new Set();
-  return elements.filter(el => {
+  const filterTracks = candidates => candidates.filter(el => {
+    if (el?.closest?.(ownedSelector)) return false;
     const meta = getMeta(el);
     if (typeof isSoundCloudTrackUrl === 'function' && meta?.link
         && /^https?:\/\/soundcloud\.com\//i.test(meta.link) && !isSoundCloudTrackUrl(meta.link)) {
+      return false;
+    }
+    if (!meta?.link
+        && (typeof soundCloudInteger === 'function' ? soundCloudInteger(meta?.soundcloudId, 1) === null : !meta?.soundcloudId)
+        && typeof el?.querySelector === 'function' && (!meta?.title || meta.title === '—')) {
       return false;
     }
     const id = trackCacheKey(meta) || el;
@@ -16703,6 +16748,17 @@ function currentPageTrackElements() {
     seen.add(id);
     return true;
   });
+
+  const filtered = filterTracks(elements);
+  if (filtered.length > 0) return filtered;
+
+  const fallback = [];
+  for (const candidate of document.querySelectorAll('main [role="listitem"], main article, [role="list"] > [role="listitem"]')) {
+    if (candidate.closest?.(ownedSelector)) continue;
+    if (candidate.querySelector?.('[role="listitem"], article')) continue;
+    if (getLink(candidate)) fallback.push(candidate);
+  }
+  return filterTracks(fallback);
 }
 
 function beginCollectionRequest(sourcePage, ownsLoading = true, ownsBusy = false) {
@@ -16786,6 +16842,12 @@ async function loadTracks(request = null, snapshotPromise = null) {
   for (let i = 0; i < 20; i++) {
     collect();
     if ((preserveScrolledLikes ? seen.size : current.length) > 0) break;
+    if (i >= 1 && /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(sourcePage || '')
+        && typeof state !== 'undefined'
+        && state?._lastPlaylistSnapshotIssue?.reason === 'auth-required'
+        && state._lastPlaylistSnapshotIssue.url === (typeof playlistBase === 'function' ? playlistBase(sourcePage) : sourcePage)) {
+      return [];
+    }
     await pause(500);
     if (!currentRequest()) return [];
   }
@@ -17319,31 +17381,55 @@ function domVisiblePlaylistTrackCount(sourcePage) {
 // if an expired/signed-out oauth_token cookie returns 401/403.
 async function fetchSoundCloudApiJson(url, options = {}) {
   const signal = options.signal || null;
+  const timeoutMs = options.timeoutMs;
+  const baseHeaders = options.headers && typeof options.headers === 'object' ? options.headers : null;
   const oauthToken = options.allowOAuth !== false && typeof readSoundCloudOAuthToken === 'function'
     ? readSoundCloudOAuthToken()
     : '';
   if (oauthToken) {
     const authed = await fetchSoundCloudResource(url, 'json', {
       signal,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       credentials: 'omit',
-      headers: { Authorization: `OAuth ${oauthToken}` },
+      headers: { ...(baseHeaders || {}), Authorization: `OAuth ${oauthToken}` },
     });
     if (signal?.aborted) return authed;
     if (authed.status !== 401 && authed.status !== 403) return authed;
   }
-  return fetchSoundCloudResource(url, 'json', { signal, credentials: 'omit' });
+  return fetchSoundCloudResource(url, 'json', {
+    signal,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    credentials: 'omit',
+    ...(baseHeaders ? { headers: baseHeaders } : {}),
+  });
 }
 
 async function fetchPlaylistTracksByIdFromApi(playlistId, sourcePage, signal = null) {
   const numericId = soundCloudInteger(playlistId, 1);
+  const rawUrn = numericId === null && typeof playlistId === 'string' && playlistId.trim() && !/^\d+$/.test(playlistId.trim())
+    ? playlistId.trim()
+    : '';
+  let discoverSlug = '';
+  if (numericId === null && !rawUrn) {
+    try {
+      const parsed = new URL(String(sourcePage || ''), 'https://soundcloud.com');
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (parts.length >= 3 && parts[0].toLowerCase() === 'discover' && parts[1].toLowerCase() === 'sets' && parts[2]) {
+        try { discoverSlug = decodeURIComponent(parts[2]); } catch (_) { discoverSlug = parts[2]; }
+      }
+    } catch (_) {}
+  }
+  const systemUrn = rawUrn || (discoverSlug ? `soundcloud:system-playlists:${discoverSlug}` : '');
   const byId = new Map();
-  if (numericId === null || typeof discoverSoundCloudClientIdFromBundle !== 'function') return byId;
-  const secretToken = extractSoundCloudSecretToken(sourcePage);
+  if ((numericId === null && !systemUrn) || typeof discoverSoundCloudClientIdFromBundle !== 'function') return byId;
+  const secretToken = numericId !== null ? extractSoundCloudSecretToken(sourcePage) : '';
   const rejectedClients = new Set();
   let clientId = await discoverSoundCloudClientIdFromBundle(rejectedClients, { signal });
   for (let attempt = 0; attempt < 3 && clientId && !signal?.aborted; attempt++) {
     try {
-      const endpoint = new URL(`https://api-v2.soundcloud.com/playlists/${numericId}`);
+      const endpoint = numericId !== null
+        ? new URL(`https://api-v2.soundcloud.com/playlists/${numericId}`)
+        : new URL(`https://api-v2.soundcloud.com/system-playlists/${encodeURIComponent(systemUrn)}`);
       endpoint.searchParams.set('representation', 'full');
       endpoint.searchParams.set('client_id', clientId);
       if (secretToken) endpoint.searchParams.set('secret_token', secretToken);
@@ -17374,47 +17460,184 @@ async function fetchPlaylistTracksByIdFromApi(playlistId, sourcePage, signal = n
 async function fetchLivePlaylistSnapshotViaApi(sourcePage, signal = null) {
   if (!/soundcloud\.com\/[^/]+\/sets\//.test(sourcePage || '')) return null;
   if (typeof discoverSoundCloudClientIdFromBundle !== 'function') return null;
+
+  const isPlaylistKind = kind => kind === 'playlist' || kind === 'system-playlist';
+  const snapshotFromApiData = (data, allowMissingKind = false) => {
+    if (!data || (!isPlaylistKind(data.kind) && !(allowMissingKind && Array.isArray(data.tracks)))) return null;
+    if (!Array.isArray(data.tracks)) return null;
+    const rawTracks = data.tracks;
+    const tracks = rawTracks.filter(track => soundCloudInteger(track?.id, 1) !== null);
+    const rawCount = data.track_count ?? data.trackCount;
+    const trackCount = soundCloudInteger(rawCount);
+    if (!tracks.length && !(trackCount === 0 && rawTracks.length === 0)) return null;
+    const isSystem = data.kind === 'system-playlist' || allowMissingKind;
+    const rawId = data.id || data.urn || null;
+    const id = typeof rawId === 'string' ? (rawId.trim() || null) : (rawId || null);
+    const complete = trackCount !== null
+      ? (rawTracks.length === tracks.length && tracks.length === trackCount)
+      : Boolean(isSystem && rawCount == null && tracks.length > 0 && rawTracks.length === tracks.length);
+    return {
+      id,
+      trackCount: trackCount !== null ? trackCount : (complete ? tracks.length : null),
+      complete,
+      tracks,
+    };
+  };
+  const hasStubOrIncompleteTracks = snap => {
+    if (!snap || !snap.complete || !snap.tracks.length) return true;
+    return snap.tracks.some(track => !track?.permalink_url || !track?.title
+      || (!track?.user?.username && !track?.publisher_metadata?.artist));
+  };
+
+  let discoverSlug = '';
+  try {
+    const parsed = new URL(String(sourcePage || ''), 'https://soundcloud.com');
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts.length >= 3 && parts[0].toLowerCase() === 'discover' && parts[1].toLowerCase() === 'sets' && parts[2]) {
+      try { discoverSlug = decodeURIComponent(parts[2]); } catch (_) { discoverSlug = parts[2]; }
+    }
+  } catch (_) {}
+  const isDiscoverPlaylist = Boolean(discoverSlug);
+  const cleanUrl = String(sourcePage).split(/[?#]/)[0].replace(/\/+$/, '');
+  const resolveUrl = isDiscoverPlaylist && discoverSlug
+    ? cleanUrl.replace(/(\/discover\/sets\/)[^/?#]+/i, (_, prefix) => `${prefix}${discoverSlug}`)
+    : cleanUrl;
+
+  const extractSystemUrn = data => {
+    for (const candidate of [data?.urn, data?.id]) {
+      if (typeof candidate === 'string' && candidate.trim() && !/^\d+$/.test(candidate.trim())) {
+        return candidate.trim();
+      }
+    }
+    return discoverSlug ? `soundcloud:system-playlists:${discoverSlug}` : '';
+  };
+
   const rejectedClients = new Set();
   let clientId = await discoverSoundCloudClientIdFromBundle(rejectedClients, { signal });
   if (!clientId || signal?.aborted) return null;
-  const cleanUrl = String(sourcePage).split(/[?#]/)[0].replace(/\/+$/, '');
+
+  let resolveAttempted = false;
+  let resolvedData = null;
+  let resolvedSnap = null;
+  let sawAuthError = false;
+  let lastHttpStatus = null;
+
   for (let attempt = 0; attempt < 3 && clientId && !signal?.aborted; attempt++) {
     try {
-      const endpoint = new URL('https://api-v2.soundcloud.com/resolve');
-      endpoint.searchParams.set('url', cleanUrl);
-      endpoint.searchParams.set('client_id', clientId);
-      const response = await fetchSoundCloudApiJson(endpoint, { signal });
-      if (signal?.aborted) return null;
-      if ((response.status === 401 || response.status === 403) && attempt < 2) {
-        rejectedClients.add(clientId);
-        if (typeof forgetSoundCloudClientId === 'function') forgetSoundCloudClientId(clientId);
-        else if (typeof state !== 'undefined' && state?._clientId === clientId) state._clientId = '';
-        clientId = await discoverSoundCloudClientIdFromBundle(rejectedClients, {
-          signal, bundleOnly: true, allowHtmlRefresh: true,
-        });
-        continue;
+      if (!resolveAttempted) {
+        const endpoint = new URL('https://api-v2.soundcloud.com/resolve');
+        endpoint.searchParams.set('url', resolveUrl);
+        endpoint.searchParams.set('client_id', clientId);
+        const response = await fetchSoundCloudApiJson(endpoint, { signal });
+        if (signal?.aborted) return null;
+        lastHttpStatus = response?.status ?? null;
+        if (response.status === 401 || response.status === 403) {
+          sawAuthError = true;
+          if (attempt < 2) {
+            rejectedClients.add(clientId);
+            if (typeof forgetSoundCloudClientId === 'function') forgetSoundCloudClientId(clientId);
+            else if (typeof state !== 'undefined' && state?._clientId === clientId) state._clientId = '';
+            clientId = await discoverSoundCloudClientIdFromBundle(rejectedClients, {
+              signal, bundleOnly: true, allowHtmlRefresh: true,
+            });
+            continue;
+          }
+        }
+        resolveAttempted = true;
+        if (response?.ok) {
+          resolvedData = response.data;
+          resolvedSnap = snapshotFromApiData(resolvedData, false);
+        }
       }
-      const data = response?.data;
-      if (!response?.ok || data?.kind !== 'playlist' || !Array.isArray(data?.tracks)) return null;
-      const rawTracks = data.tracks;
-      const tracks = rawTracks.filter(track => soundCloudInteger(track?.id, 1) !== null);
-      const trackCount = soundCloudInteger(data.track_count ?? data.trackCount);
-      if (!tracks.length && !(trackCount === 0 && rawTracks.length === 0)) return null;
-      return {
-        id: data.id || null,
-        trackCount,
-        complete: trackCount !== null && rawTracks.length === tracks.length && tracks.length === trackCount,
-        tracks,
-      };
+
+      const isSystemData = resolvedData?.kind === 'system-playlist'
+        || (typeof resolvedData?.urn === 'string' && resolvedData.urn.includes('system-playlists'))
+        || (typeof resolvedData?.id === 'string' && resolvedData.id.includes('system-playlists'));
+
+      if (!isDiscoverPlaylist && !isSystemData) {
+        if (resolvedSnap && typeof state !== 'undefined' && state?._lastPlaylistSnapshotIssue?.url === (typeof playlistBase === 'function' ? playlistBase(sourcePage) : cleanUrl)) {
+          state._lastPlaylistSnapshotIssue = null;
+        }
+        return resolvedSnap;
+      }
+
+      if (resolvedSnap && !hasStubOrIncompleteTracks(resolvedSnap)) {
+        if (typeof state !== 'undefined' && state) state._lastPlaylistSnapshotIssue = null;
+        return resolvedSnap;
+      }
+
+      const systemUrn = extractSystemUrn(resolvedData);
+      if (systemUrn) {
+        const sysEndpoint = new URL(`https://api-v2.soundcloud.com/system-playlists/${encodeURIComponent(systemUrn)}`);
+        sysEndpoint.searchParams.set('representation', 'full');
+        sysEndpoint.searchParams.set('client_id', clientId);
+        const sysResponse = await fetchSoundCloudApiJson(sysEndpoint, { signal });
+        if (signal?.aborted) return null;
+        lastHttpStatus = sysResponse?.status ?? lastHttpStatus;
+        if (sysResponse.status === 401 || sysResponse.status === 403) {
+          sawAuthError = true;
+          if (attempt < 2) {
+            rejectedClients.add(clientId);
+            if (typeof forgetSoundCloudClientId === 'function') forgetSoundCloudClientId(clientId);
+            else if (typeof state !== 'undefined' && state?._clientId === clientId) state._clientId = '';
+            clientId = await discoverSoundCloudClientIdFromBundle(rejectedClients, {
+              signal, bundleOnly: true, allowHtmlRefresh: true,
+            });
+            continue;
+          }
+        }
+        if (sysResponse?.ok) {
+          const sysSnap = snapshotFromApiData(sysResponse.data, true);
+          if (sysSnap && (sysSnap.tracks.length > 0 || sysSnap.complete)) {
+            if (typeof state !== 'undefined' && state) state._lastPlaylistSnapshotIssue = null;
+            return sysSnap;
+          }
+        }
+      }
+
+      if (resolvedSnap) {
+        if (typeof state !== 'undefined' && state) state._lastPlaylistSnapshotIssue = null;
+        return resolvedSnap;
+      }
+      break;
     } catch (_) {
-      return null;
+      return resolvedSnap;
     }
   }
-  return null;
+
+  if (typeof state !== 'undefined' && state && (isDiscoverPlaylist || sawAuthError)) {
+    const base = typeof playlistBase === 'function' ? playlistBase(sourcePage) : cleanUrl;
+    if (sawAuthError || lastHttpStatus === 401 || lastHttpStatus === 403) {
+      state._lastPlaylistSnapshotIssue = { url: base, reason: 'auth-required', at: Date.now() };
+    }
+  }
+  return resolvedSnap;
 }
 
 async function fetchLivePlaylistSnapshot(sourcePage, signal = null) {
   if (!/soundcloud\.com\/[^/]+\/sets\//.test(sourcePage || '')) return null;
+  const isDiscoverPlaylist = (() => {
+    try {
+      const parsed = new URL(String(sourcePage || ''), 'https://soundcloud.com');
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      return parts.length >= 3 && parts[0].toLowerCase() === 'discover' && parts[1].toLowerCase() === 'sets' && Boolean(parts[2]);
+    } catch (_) {
+      return /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(String(sourcePage || ''));
+    }
+  })();
+
+  const liveHydrationSnapshot = () => {
+    try {
+      const roots = typeof soundCloudHydrationRoots === 'function'
+        ? soundCloudHydrationRoots()
+        : (typeof pageWindow !== 'undefined' ? pageWindow?.__sc_hydration : null);
+      if (!Array.isArray(roots) || !roots.length) return null;
+      return playlistSnapshotFromHtml(roots, sourcePage, { requirePermalinkMatch: true });
+    } catch (_) {
+      return null;
+    }
+  };
+
   let htmlSnapshot = null;
   try {
     const requestUrl = new URL(sourcePage);
@@ -17443,11 +17666,36 @@ async function fetchLivePlaylistSnapshot(sourcePage, signal = null) {
     htmlSnapshot = null;
   }
   if (signal?.aborted) return null;
+
+  if (isDiscoverPlaylist) {
+    const htmlUsable = Boolean(htmlSnapshot?.complete && htmlSnapshot.tracks.length > 0);
+    if (!htmlUsable) {
+      const apiSnapshot = typeof fetchLivePlaylistSnapshotViaApi === 'function'
+        ? await fetchLivePlaylistSnapshotViaApi(sourcePage, signal)
+        : null;
+      if (signal?.aborted) return null;
+      if (apiSnapshot && (apiSnapshot.tracks.length > 0 || apiSnapshot.complete)) {
+        if (apiSnapshot.complete || !htmlSnapshot) return apiSnapshot;
+      }
+      const hydrationSnapshot = liveHydrationSnapshot();
+      if (hydrationSnapshot && (hydrationSnapshot.tracks.length > 0 || hydrationSnapshot.complete)) {
+        if (!apiSnapshot || (hydrationSnapshot.complete && !apiSnapshot.complete)
+            || (hydrationSnapshot.tracks.length > apiSnapshot.tracks.length)) {
+          return hydrationSnapshot;
+        }
+      }
+      if (apiSnapshot) return apiSnapshot;
+      if (htmlSnapshot) return htmlSnapshot;
+      return null;
+    }
+  }
+
   if (!htmlSnapshot) {
     if (typeof fetchLivePlaylistSnapshotViaApi === 'function') {
-      return fetchLivePlaylistSnapshotViaApi(sourcePage, signal);
+      const apiSnapshot = await fetchLivePlaylistSnapshotViaApi(sourcePage, signal);
+      if (apiSnapshot || signal?.aborted) return apiSnapshot;
     }
-    return null;
+    return liveHydrationSnapshot();
   }
   if (typeof domVisiblePlaylistTrackCount === 'function' && typeof fetchLivePlaylistSnapshotViaApi === 'function') {
     const domCount = domVisiblePlaylistTrackCount(sourcePage);
@@ -17824,10 +18072,13 @@ async function resolvePlaylistSnapshotMetas(snapshot, sourcePage, existingMetas 
       const m = resolvedById.get(id);
       return !m?.artist || m.artist === '—';
     });
+    const hasPlaylistApiTarget = soundCloudInteger(snapshot?.id, 1) !== null
+      || (typeof snapshot?.id === 'string' && snapshot.id.trim().length > 0)
+      || /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(sourcePage || '');
     if (stillUnresolved.length && !signal?.aborted
         && typeof fetchPlaylistTracksByIdFromApi === 'function'
-        && soundCloudInteger(snapshot?.id, 1) !== null) {
-      const playlistTracks = await fetchPlaylistTracksByIdFromApi(snapshot.id, sourcePage, signal);
+        && hasPlaylistApiTarget) {
+      const playlistTracks = await fetchPlaylistTracksByIdFromApi(snapshot?.id, sourcePage, signal);
       for (const id of stillUnresolved) {
         const apiTrack = playlistTracks.get(id);
         const position = positionsById.get(id);
@@ -17864,7 +18115,9 @@ function readSoundCloudOAuthToken() {
   try {
     const rawCookie = typeof document?.cookie === 'string' ? document.cookie : '';
     const match = rawCookie.match(/(?:^|;\s*)oauth_token=([^;]+)/);
-    return match ? decodeURIComponent(match[1].trim()) : '';
+    if (!match) return '';
+    const raw = match[1].trim();
+    try { return decodeURIComponent(raw); } catch (_) { return raw; }
   } catch (_) {
     return '';
   }
@@ -18701,12 +18954,16 @@ async function syncLiveQueue(options) {
             } else {
               meta = await resolveLiveTrackMeta(track, sourcePage, position, signal);
             }
+            const hasPlaylistLookup = typeof soundCloudInteger === 'function'
+              ? (soundCloudInteger(snapshot?.id, 1) !== null
+                || (typeof snapshot?.id === 'string' && snapshot.id.trim().length > 0)
+                || /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(sourcePage || ''))
+              : Boolean(snapshot?.id);
             if ((!meta || !meta.artist || meta.artist === '—')
                 && typeof fetchPlaylistTracksByIdFromApi === 'function'
-                && typeof soundCloudInteger === 'function'
-                && soundCloudInteger(snapshot?.id, 1) !== null) {
+                && hasPlaylistLookup) {
               if (playlistTracksFallback === null) {
-                playlistTracksFallback = await fetchPlaylistTracksByIdFromApi(snapshot.id, sourcePage, signal);
+                playlistTracksFallback = await fetchPlaylistTracksByIdFromApi(snapshot?.id, sourcePage, signal);
               }
               const plTrack = playlistTracksFallback.get(id);
               if (plTrack && typeof metaFromSoundCloudTrack === 'function') {
@@ -18878,16 +19135,21 @@ async function syncLiveQueue(options) {
           const missingPrivatePlaylists = new Map();
           for (const entry of candidatesToRefresh) {
             if (apiReturnedIds.has(entry.id)) continue;
-            const plId = soundCloudInteger(entry.snapshot?.id, 1);
-            if (plId !== null && !missingPrivatePlaylists.has(plId)) {
-              missingPrivatePlaylists.set(plId, entry);
+            const plNumId = soundCloudInteger(entry.snapshot?.id, 1);
+            const plStrId = plNumId === null && typeof entry.snapshot?.id === 'string' && entry.snapshot.id.trim()
+              ? entry.snapshot.id.trim()
+              : null;
+            const isDiscover = /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(entry.sourcePage || '');
+            const plKey = plNumId !== null ? plNumId : (plStrId || (isDiscover ? `discover:${entry.sourcePage}` : null));
+            if (plKey !== null && !missingPrivatePlaylists.has(plKey)) {
+              missingPrivatePlaylists.set(plKey, entry);
             }
           }
           if (missingPrivatePlaylists.size && !signal?.aborted
               && typeof fetchPlaylistTracksByIdFromApi === 'function'
               && (forced || now - (Number(state._liveSyncLastPlaylistMetaFallbackAt) || 0) >= 120_000)) {
             state._liveSyncLastPlaylistMetaFallbackAt = now;
-            for (const [plId, entry] of missingPrivatePlaylists) {
+            for (const [, entry] of missingPrivatePlaylists) {
               if (!sessionValid()) return 0;
               const plPositions = new Map();
               if (Array.isArray(entry.snapshot?.tracks)) {
@@ -18896,7 +19158,7 @@ async function syncLiveQueue(options) {
                   if (Number.isFinite(tid) && !plPositions.has(tid)) plPositions.set(tid, idx + 1);
                 });
               }
-              const playlistTracks = await fetchPlaylistTracksByIdFromApi(plId, entry.sourcePage, signal);
+              const playlistTracks = await fetchPlaylistTracksByIdFromApi(entry.snapshot?.id, entry.sourcePage, signal);
               if (!sessionValid()) return 0;
               if (playlistTracks instanceof Map) {
                 for (const [trackIdKey, plTrack] of playlistTracks) {
@@ -19119,6 +19381,22 @@ function resetLiveQueueSync() {
   state._liveSyncTimer = null;
 }
 
+function emptyCollectionNoticeMessage(pageUrl, snapshot = null) {
+  const isDiscover = /soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '');
+  if (!isDiscover) return 'no tracks found on this page';
+  const base = typeof playlistBase === 'function' ? playlistBase(pageUrl) : String(pageUrl || '').split(/[?#]/)[0].replace(/\/+$/, '');
+  const issue = typeof state !== 'undefined' ? state?._lastPlaylistSnapshotIssue : null;
+  const authIssue = Boolean(issue && issue.reason === 'auth-required' && issue.url === base);
+  const hasOAuth = typeof readSoundCloudOAuthToken === 'function' ? Boolean(readSoundCloudOAuthToken()) : false;
+  if (authIssue || (!hasOAuth && /(?:%3a%3a|::)/i.test(pageUrl || '') && !snapshot?.tracks?.length)) {
+    return 'Sign in to SoundCloud to load this generated playlist';
+  }
+  if (snapshot?.complete && snapshot.trackCount === 0) {
+    return 'This generated playlist has no tracks';
+  }
+  return 'No tracks found on this generated playlist';
+}
+
 async function mergeCurrentPage() {
   if (!state.active) { showMergeToast(-1); return; }
   if (state.busy && state._crossfading && (state._userPaused || state._crossfadePausedByUser)) {
@@ -19148,7 +19426,18 @@ async function mergeCurrentPage() {
     if (!collectionRequestCurrent(request) || !state.active) return;
     const collection = await completePlaylistCollection(pageUrl, pageEls, snapshotPromise, request.signal);
     if (!collectionRequestCurrent(request) || !state.active) return;
-    if (!collection.meta.length && !collection.complete) { showMergeToast(0); return; }
+    if (!collection.meta.length && !collection.complete) {
+      if (/soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '')) {
+        const snapshot = await snapshotPromise.catch(() => null);
+        const msg = typeof emptyCollectionNoticeMessage === 'function'
+          ? emptyCollectionNoticeMessage(pageUrl, snapshot)
+          : 'No tracks found on this generated playlist';
+        showMergeToast(msg);
+      } else {
+        showMergeToast(0);
+      }
+      return;
+    }
     const identities = trackIdentityIndex(state.meta);
     const added = [];
     const members = [];
@@ -19198,6 +19487,597 @@ async function mergeCurrentPage() {
       btn.style.opacity = ''; btn.style.pointerEvents = '';
     }
     finishCollectionRequest(request);
+  }
+}
+
+const SOUNDCLOUD_PLAYLIST_TRACK_LIMIT = 500;
+
+function safePlaylistSaveUrlOrigin() {
+  return typeof location !== 'undefined' && location?.origin ? location.origin : 'https://soundcloud.com';
+}
+
+function normalizedTrackPermalinkForSave(meta) {
+  const raw = meta?.link || meta?.permalink_url || meta?.permalinkUrl || '';
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  if (typeof normalizeTrackUrl === 'function' && typeof location !== 'undefined' && location?.origin) {
+    return normalizeTrackUrl(raw);
+  }
+  try {
+    const parsed = new URL(raw, safePlaylistSaveUrlOrigin());
+    return /^https?:$/.test(parsed.protocol)
+      ? `${parsed.origin}${parsed.pathname}`.replace(/\/$/, '').toLowerCase()
+      : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function cleanResolveTrackUrlForPlaylistSave(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim(), safePlaylistSaveUrlOrigin());
+    if (!/^https?:$/i.test(parsed.protocol)) return '';
+    if (!/^(?:www\.|m\.)?soundcloud\.com$/i.test(parsed.hostname)) return '';
+    const secretToken = parsed.searchParams.get('secret_token');
+    const base = `https://soundcloud.com${parsed.pathname.replace(/\/+$/, '')}`;
+    return secretToken && /^s-[A-Za-z0-9_-]+$/i.test(secretToken)
+      ? `${base}?secret_token=${encodeURIComponent(secretToken)}`
+      : base;
+  } catch (_) {
+    return '';
+  }
+}
+
+function safeSoundCloudPlaylistUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'soundcloud.com') return '';
+    if (parsed.username || parsed.password || parsed.port) return '';
+    return parsed.href.startsWith('https://soundcloud.com/') ? parsed.href : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function parsePlaylistSaveNumericId(raw) {
+  if (typeof soundCloudInteger === 'function') return soundCloudInteger(raw, 1);
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^\d+$/.test(raw.trim()))) return null;
+  const num = Number(raw);
+  return Number.isSafeInteger(num) && num >= 1 ? num : null;
+}
+
+function isTrackMetaValidForPlaylistSave(meta, ti = -1) {
+  if (!meta || typeof meta !== 'object') return false;
+  if (meta.unavailable || meta.removedFromPlaylist || meta.deleted) return false;
+  if (meta.isDjDiscovery && !state?.djMode && !meta.liked
+      && state?._deckTrack !== ti && !(Array.isArray(state?.playNext) && state.playNext.includes(ti))) {
+    return false;
+  }
+  const hasId = parsePlaylistSaveNumericId(meta.soundcloudId ?? meta.id) !== null;
+  const rawLink = meta.link || meta.permalink_url || meta.permalinkUrl || '';
+  const hasLink = typeof rawLink === 'string' && rawLink.trim().length > 0;
+  const hasTitle = typeof meta.title === 'string' && meta.title.trim().length > 0 && meta.title.trim() !== '—';
+  return hasId || hasLink || hasTitle;
+}
+
+function deduplicateTrackMetasForSave(rawMetas) {
+  const seenIds = new Set();
+  const seenAllLinks = new Set();
+  const seenLinkOnly = new Set();
+  const seenFallbacks = new Set();
+  const result = [];
+
+  for (const meta of rawMetas) {
+    const id = parsePlaylistSaveNumericId(meta?.soundcloudId ?? meta?.id);
+    const normLink = normalizedTrackPermalinkForSave(meta);
+
+    if (id !== null) {
+      if (seenIds.has(id) || (normLink && seenLinkOnly.has(normLink))) continue;
+      seenIds.add(id);
+      if (normLink) seenAllLinks.add(normLink);
+      result.push(meta);
+      continue;
+    }
+
+    if (normLink) {
+      if (seenAllLinks.has(normLink)) continue;
+      seenAllLinks.add(normLink);
+      seenLinkOnly.add(normLink);
+      result.push(meta);
+      continue;
+    }
+
+    const fallbackKey = typeof trackCacheKey === 'function' ? trackCacheKey(meta) : null;
+    if (fallbackKey) {
+      if (seenFallbacks.has(fallbackKey)) continue;
+      seenFallbacks.add(fallbackKey);
+    }
+    result.push(meta);
+  }
+
+  return result;
+}
+
+function collectQueueTracksForPlaylistSave({ order = 'merged', deduplicate = true } = {}) {
+  const metasSource = Array.isArray(state?.meta) ? state.meta : [];
+  const history = Array.isArray(state?.history) ? state.history : [];
+  const queue = Array.isArray(state?.queue) ? state.queue : [];
+  const playNext = Array.isArray(state?.playNext) ? state.playNext : [];
+  const rawPos = Number(state?.pos);
+  const pos = Number.isInteger(rawPos) && rawPos >= 0 ? rawPos : 0;
+  const isValidIndex = ti => Number.isInteger(ti) && ti >= 0 && ti < metasSource.length
+    && isTrackMetaValidForPlaylistSave(metasSource[ti], ti);
+
+  const validHistory = history.filter(isValidIndex);
+  const currentTi = pos < queue.length && isValidIndex(queue[pos]) ? queue[pos] : undefined;
+  const validPlayNext = [];
+  const playNextSet = new Set();
+  for (const ti of playNext) {
+    if (!isValidIndex(ti) || ti === currentTi || playNextSet.has(ti)) continue;
+    playNextSet.add(ti);
+    validPlayNext.push(ti);
+  }
+  const validUpcoming = [];
+  for (let qi = pos + 1; qi < queue.length; qi++) {
+    const ti = queue[qi];
+    if (!isValidIndex(ti) || ti === currentTi || playNextSet.has(ti)) continue;
+    validUpcoming.push(ti);
+  }
+
+  let orderedIndices;
+  if (order === 'shuffled') {
+    orderedIndices = [
+      ...validHistory,
+      ...(currentTi !== undefined ? [currentTi] : []),
+      ...validPlayNext,
+      ...validUpcoming,
+    ];
+  } else {
+    const activeSet = new Set([
+      ...validHistory,
+      ...(currentTi !== undefined ? [currentTi] : []),
+      ...validPlayNext,
+      ...validUpcoming,
+    ]);
+    orderedIndices = [];
+    for (let ti = 0; ti < metasSource.length; ti++) {
+      if (activeSet.has(ti)) orderedIndices.push(ti);
+    }
+  }
+
+  const rawMetas = orderedIndices.map(ti => metasSource[ti]);
+  const totalCount = rawMetas.length;
+  const shouldDeduplicate = deduplicate !== false;
+  const filteredMetas = shouldDeduplicate ? deduplicateTrackMetasForSave(rawMetas) : rawMetas.slice();
+  const uniqueCount = filteredMetas.length;
+  const duplicatesRemoved = shouldDeduplicate ? totalCount - uniqueCount : 0;
+  const metas = filteredMetas.slice(0, SOUNDCLOUD_PLAYLIST_TRACK_LIMIT);
+  const cappedCount = metas.length;
+  const truncatedCount = Math.max(0, uniqueCount - cappedCount);
+
+  return {
+    metas,
+    totalCount,
+    uniqueCount,
+    duplicatesRemoved,
+    cappedCount,
+    truncatedCount,
+  };
+}
+
+function defaultSavedPlaylistTitle() {
+  const sourceCount = state?._liveSyncSources instanceof Map ? state._liveSyncSources.size : 0;
+  if (sourceCount > 1) return 'True Shuffle · Mixed Queue';
+
+  let label = '';
+  const playlistUrl = typeof state?.playlistUrl === 'string' ? state.playlistUrl : '';
+  const currentUrl = typeof location !== 'undefined' && typeof location.href === 'string' ? location.href : '';
+  const onSourcePage = Boolean(
+    playlistUrl
+    && currentUrl
+    && typeof playlistBase === 'function'
+    && playlistBase(currentUrl) === playlistBase(playlistUrl),
+  );
+
+  if (typeof soundCloudHydrationRoots === 'function' && playlistUrl) {
+    const roots = soundCloudHydrationRoots();
+    const wanted = normalizedTrackPermalinkForSave({ link: playlistUrl }).replace(/\/s-[a-z0-9_-]+$/i, '');
+    if (Array.isArray(roots) && wanted) {
+      for (const entry of roots) {
+        const data = entry?.data || entry;
+        if (!data || typeof data !== 'object') continue;
+        if (data.kind !== 'playlist' && data.kind !== 'system-playlist'
+            && entry?.hydratable !== 'playlist' && entry?.hydratable !== 'systemPlaylist') continue;
+        const candidate = normalizedTrackPermalinkForSave({
+          link: data.permalink_url || data.permalinkUrl || '',
+        }).replace(/\/s-[a-z0-9_-]+$/i, '');
+        if (candidate === wanted && typeof data.title === 'string' && data.title.trim()) {
+          label = data.title.trim();
+          break;
+        }
+      }
+    }
+  }
+
+  if (!label && (onSourcePage || !playlistUrl) && typeof document !== 'undefined') {
+    if (typeof document.querySelector === 'function') {
+      const titleEl = document.querySelector(
+        '.fullHero__title .soundTitle__title span, .fullHero__title .soundTitle__title, .systemPlaylistDetails__title, h1.soundTitle__title, .soundTitle__title',
+      );
+      const text = String(titleEl?.textContent || '').trim();
+      if (text && text !== '—') label = text;
+    }
+    if (!label && typeof document.title === 'string') {
+      const cleaned = document.title
+        .replace(/\s*\|\s*Listen online for free on SoundCloud\s*$/i, '')
+        .replace(/\s*on SoundCloud\s*$/i, '')
+        .replace(/^Stream\s+/i, '')
+        .trim();
+      if (cleaned && !/^(?:SoundCloud|True Shuffle|Discover|Stream)$/i.test(cleaned)) {
+        label = cleaned;
+      }
+    }
+  }
+
+  const normalized = label.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return 'True Shuffle · Mixed Queue';
+  return `True Shuffle · ${normalized}`.slice(0, 200);
+}
+
+function extractSoundCloudPlaylistErrorDetail(data) {
+  if (!data || typeof data !== 'object') return '';
+  const parts = [];
+  if (Array.isArray(data.errors)) {
+    for (const item of data.errors) {
+      if (typeof item === 'string' && item.trim()) parts.push(item.trim());
+      else if (item && typeof item === 'object') {
+        const msg = item.error_message || item.message || item.error;
+        if (typeof msg === 'string' && msg.trim()) parts.push(msg.trim());
+      }
+    }
+  }
+  for (const field of ['tracks', 'title', 'error_message', 'message', 'error']) {
+    const val = data[field];
+    if (typeof val === 'string' && val.trim()) parts.push(val.trim());
+    else if (Array.isArray(val)) {
+      for (const entry of val) {
+        if (typeof entry === 'string' && entry.trim()) parts.push(entry.trim());
+        else if (entry && typeof entry === 'object' && typeof entry.message === 'string' && entry.message.trim()) {
+          parts.push(entry.message.trim());
+        }
+      }
+    }
+  }
+  return [...new Set(parts)].join('; ').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 220);
+}
+
+async function readResponseJsonSafe(response) {
+  if (!response) return null;
+  if (typeof response.text === 'function') {
+    const raw = await response.text().catch(() => '');
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+  if (typeof response.json === 'function') {
+    return response.json().catch(() => null);
+  }
+  return null;
+}
+
+async function saveQueueAsSoundCloudPlaylist({
+  title,
+  sharing = 'private',
+  order = 'merged',
+  deduplicate = true,
+  signal = null,
+} = {}) {
+  const oauthToken = typeof readSoundCloudOAuthToken === 'function' ? readSoundCloudOAuthToken() : '';
+  if (!oauthToken) {
+    return {
+      ok: false,
+      reason: 'auth-missing',
+      error: 'Sign in to SoundCloud first to save playlists.',
+    };
+  }
+  if (signal?.aborted) {
+    return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+  }
+
+  const shouldDeduplicate = deduplicate !== false;
+  const collected = collectQueueTracksForPlaylistSave({ order, deduplicate: shouldDeduplicate });
+  if (!collected.metas.length) {
+    return {
+      ok: false,
+      reason: 'empty',
+      error: 'No tracks available to save.',
+    };
+  }
+
+  const rawTitle = title === undefined ? defaultSavedPlaylistTitle() : title;
+  const cleanTitle = String(rawTitle ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, 200);
+  if (!cleanTitle) {
+    return {
+      ok: false,
+      reason: 'invalid-title',
+      error: 'Enter a playlist name.',
+    };
+  }
+  const cleanSharing = sharing === 'public' ? 'public' : 'private';
+
+  if (typeof discoverSoundCloudClientIdFromBundle !== 'function') {
+    return {
+      ok: false,
+      reason: 'client-id-missing',
+      error: 'Could not discover a SoundCloud API client ID.',
+    };
+  }
+
+  const rejectedClients = new Set();
+  let clientId = '';
+  let refreshPromise = null;
+  const refreshClientId = async (failedId = '') => {
+    if (failedId) {
+      rejectedClients.add(failedId);
+      if (typeof forgetSoundCloudClientId === 'function') forgetSoundCloudClientId(failedId);
+      else if (typeof state !== 'undefined' && state?._clientId === failedId) state._clientId = '';
+    }
+    if (clientId && !rejectedClients.has(clientId)) return clientId;
+    if (!refreshPromise) {
+      refreshPromise = (async () => {
+        const nextId = await discoverSoundCloudClientIdFromBundle(rejectedClients, {
+          signal,
+          bundleOnly: Boolean(failedId),
+          allowHtmlRefresh: Boolean(failedId),
+        });
+        clientId = nextId || '';
+        return clientId;
+      })().finally(() => {
+        refreshPromise = null;
+      });
+    }
+    return refreshPromise;
+  };
+
+  try {
+    const entries = collected.metas.map(meta => ({
+      meta,
+      id: parsePlaylistSaveNumericId(meta?.soundcloudId ?? meta?.id),
+      resolveUrl: '',
+    }));
+    let skippedCount = 0;
+    const resolveJobs = [];
+
+    for (const entry of entries) {
+      if (entry.id !== null) continue;
+      const resolveUrl = cleanResolveTrackUrlForPlaylistSave(
+        entry.meta?.link || entry.meta?.permalink_url || entry.meta?.permalinkUrl || '',
+      );
+      if (!resolveUrl) {
+        skippedCount++;
+        continue;
+      }
+      entry.resolveUrl = resolveUrl;
+      resolveJobs.push(entry);
+    }
+
+    if (resolveJobs.length > 0) {
+      clientId = await refreshClientId();
+      if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+      if (!clientId) {
+        return {
+          ok: false,
+          reason: 'client-id-missing',
+          error: 'Could not find a SoundCloud API client ID. Try reloading the page.',
+        };
+      }
+
+      let cursor = 0;
+      const workerCount = Math.min(4, resolveJobs.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (cursor < resolveJobs.length && !signal?.aborted) {
+          const job = resolveJobs[cursor++];
+          try {
+            let activeClientId = clientId || await refreshClientId();
+            if (!activeClientId || signal?.aborted) {
+              skippedCount++;
+              continue;
+            }
+            const buildEndpoint = cid => {
+              const ep = new URL('https://api-v2.soundcloud.com/resolve');
+              ep.searchParams.set('url', job.resolveUrl);
+              ep.searchParams.set('client_id', cid);
+              return ep;
+            };
+            let endpoint = buildEndpoint(activeClientId);
+            let res = typeof fetchSoundCloudApiJson === 'function'
+              ? await fetchSoundCloudApiJson(endpoint.href, { signal })
+              : await fetchSoundCloudResource(endpoint.href, 'json', { signal, credentials: 'omit' });
+            if (signal?.aborted) return;
+            if (res?.status === 401 || res?.status === 403) {
+              const nextClientId = await refreshClientId(activeClientId);
+              if (nextClientId && nextClientId !== activeClientId && !signal?.aborted) {
+                activeClientId = nextClientId;
+                endpoint = buildEndpoint(activeClientId);
+                res = typeof fetchSoundCloudApiJson === 'function'
+                  ? await fetchSoundCloudApiJson(endpoint.href, { signal })
+                  : await fetchSoundCloudResource(endpoint.href, 'json', { signal, credentials: 'omit' });
+              }
+            }
+            if (signal?.aborted) return;
+            const resolvedTrack = res?.ok ? res.data : null;
+            const resolvedId = resolvedTrack && (!resolvedTrack.kind || resolvedTrack.kind === 'track')
+              ? parsePlaylistSaveNumericId(resolvedTrack.id)
+              : null;
+            if (resolvedId !== null) {
+              job.id = resolvedId;
+              try {
+                if (job.meta && !job.meta.soundcloudId) job.meta.soundcloudId = resolvedId;
+              } catch (_) {}
+            } else {
+              skippedCount++;
+            }
+          } catch (error) {
+            if (error?.name === 'AbortError' || signal?.aborted) throw error;
+            skippedCount++;
+          }
+        }
+      }));
+      if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+    }
+
+    const finalIds = [];
+    const seenResolvedIds = new Set();
+    let postResolveDupes = 0;
+    for (const entry of entries) {
+      if (entry.id === null) continue;
+      if (shouldDeduplicate) {
+        if (seenResolvedIds.has(entry.id)) {
+          postResolveDupes++;
+          continue;
+        }
+        seenResolvedIds.add(entry.id);
+      }
+      finalIds.push(entry.id);
+    }
+
+    if (!finalIds.length) {
+      return {
+        ok: false,
+        reason: 'no-resolvable-tracks',
+        error: 'None of the tracks in the queue could be resolved on SoundCloud.',
+        skippedCount,
+      };
+    }
+
+    if (!clientId) clientId = await refreshClientId();
+    if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+    if (!clientId) {
+      return {
+        ok: false,
+        reason: 'client-id-missing',
+        error: 'Could not find a SoundCloud API client ID. Try reloading the page.',
+      };
+    }
+
+    const payloadBody = JSON.stringify({
+      playlist: {
+        title: cleanTitle,
+        sharing: cleanSharing,
+        tracks: finalIds,
+      },
+    });
+
+    let response = null;
+    let data = null;
+    for (let attempt = 0; attempt < 2 && clientId && !signal?.aborted; attempt++) {
+      const endpoint = new URL('https://api-v2.soundcloud.com/playlists');
+      endpoint.searchParams.set('client_id', clientId);
+      if (endpoint.protocol !== 'https:' || endpoint.hostname !== 'api-v2.soundcloud.com'
+          || endpoint.username || endpoint.password || endpoint.port) {
+        return {
+          ok: false,
+          reason: 'invalid-endpoint',
+          error: 'Refused to send SoundCloud credentials to an untrusted endpoint.',
+        };
+      }
+      const doPost = requestSignal => fetch(endpoint.href, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: `OAuth ${oauthToken}`,
+        },
+        body: payloadBody,
+        signal: requestSignal || undefined,
+      });
+      response = typeof withDeadline === 'function'
+        ? await withDeadline(doPost, 15000, signal)
+        : await doPost(signal);
+      if (signal?.aborted) return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+      data = await readResponseJsonSafe(response);
+      if ((response.status === 401 || response.status === 403) && attempt === 0) {
+        const failedClientId = clientId;
+        const refreshed = await refreshClientId(failedClientId);
+        if (refreshed && refreshed !== failedClientId && !signal?.aborted) {
+          clientId = refreshed;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (!response) {
+      return {
+        ok: false,
+        reason: 'network-error',
+        error: 'No response from SoundCloud while creating playlist.',
+      };
+    }
+
+    if (!response.ok) {
+      const detail = extractSoundCloudPlaylistErrorDetail(data);
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          reason: 'auth-rejected',
+          status: response.status,
+          error: 'SoundCloud sign-in expired or unauthorized. Refresh SoundCloud and try again.',
+        };
+      }
+      if (response.status === 422 && data && data.tracks !== undefined) {
+        return {
+          ok: false,
+          reason: 'api-error',
+          status: response.status,
+          error: detail
+            ? `Some tracks could not be saved to SoundCloud (${detail}).`
+            : 'Some tracks could not be saved to this SoundCloud playlist (HTTP 422).',
+        };
+      }
+      return {
+        ok: false,
+        reason: 'api-error',
+        status: response.status,
+        error: detail
+          ? `Could not save playlist to SoundCloud (${detail}).`
+          : `Could not save playlist to SoundCloud (HTTP ${response.status}).`,
+      };
+    }
+
+    const safeUrl = safeSoundCloudPlaylistUrl(data?.permalink_url || data?.permalinkUrl || '');
+    const savedTitle = typeof data?.title === 'string' && data.title.trim() ? data.title.trim() : cleanTitle;
+    return {
+      ok: true,
+      playlist: {
+        id: parsePlaylistSaveNumericId(data?.id),
+        title: savedTitle,
+        sharing: data?.sharing === 'public' ? 'public' : cleanSharing,
+        permalinkUrl: safeUrl,
+        trackCount: Array.isArray(data?.tracks) ? data.tracks.length : finalIds.length,
+      },
+      trackIds: finalIds,
+      savedCount: finalIds.length,
+      totalCount: collected.totalCount,
+      uniqueCount: collected.uniqueCount,
+      duplicatesRemoved: collected.duplicatesRemoved + postResolveDupes,
+      truncatedCount: collected.truncatedCount,
+      skippedCount,
+    };
+  } catch (error) {
+    if (error?.name === 'AbortError' || signal?.aborted) {
+      return { ok: false, reason: 'aborted', error: 'Playlist save canceled.' };
+    }
+    return {
+      ok: false,
+      reason: 'network-error',
+      error: 'Network error while saving playlist to SoundCloud.',
+    };
   }
 }
 
@@ -19320,13 +20200,25 @@ async function reshuffleCurrentPage() {
     const collection = await completePlaylistCollection(pageUrl, pageEls, snapshotPromise, request.signal);
     if (!collectionRequestCurrent(request) || !state.active) return;
     if (!collection.meta.length) {
-      showMergeToast('no tracks found on this page');
+      const snapshot = await snapshotPromise.catch(() => null);
+      const msg = typeof emptyCollectionNoticeMessage === 'function'
+        ? emptyCollectionNoticeMessage(pageUrl, snapshot)
+        : (/soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '')
+          ? 'No tracks found on this generated playlist'
+          : 'no tracks found on this page');
+      showMergeToast(msg);
       return;
     }
 
     const newQueue = buildReshuffledQueue([...Array(collection.meta.length).keys()], null, collection.meta);
     if (!newQueue.length) {
-      showMergeToast('no tracks found on this page');
+      const snapshot = await snapshotPromise.catch(() => null);
+      const msg = typeof emptyCollectionNoticeMessage === 'function'
+        ? emptyCollectionNoticeMessage(pageUrl, snapshot)
+        : (/soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '')
+          ? 'No tracks found on this generated playlist'
+          : 'no tracks found on this page');
+      showMergeToast(msg);
       return;
     }
 
@@ -19414,6 +20306,16 @@ async function start() {
     const collection = await completePlaylistCollection(pageUrl, pageEls, snapshotPromise, request.signal);
     if (!collectionRequestCurrent(request)) return;
     finishCollectionRequest(request);
+    if (!collection.meta.length) {
+      const snapshot = await snapshotPromise.catch(() => null);
+      const msg = typeof emptyCollectionNoticeMessage === 'function'
+        ? emptyCollectionNoticeMessage(pageUrl, snapshot)
+        : (/soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '')
+          ? 'No tracks found on this generated playlist'
+          : 'no tracks found on this page');
+      showMergeToast(msg);
+      return;
+    }
     acceptedEpoch = invalidatePlaybackSession();
     stopCrossfadeDecks();
     state.els = collection.els;
@@ -19426,7 +20328,20 @@ async function start() {
     state.playNext = [];
     state.roundPlayed = 0;
     state.roundTotal = state.queue.length;
-    if (state.queue[state.pos] === undefined) return;
+    if (state.queue[state.pos] === undefined) {
+      resetLiveQueueSync();
+      state.els = [];
+      state.meta = [];
+      state.queue = [];
+      const snapshot = await snapshotPromise.catch(() => null);
+      const msg = typeof emptyCollectionNoticeMessage === 'function'
+        ? emptyCollectionNoticeMessage(pageUrl, snapshot)
+        : (/soundcloud\.com\/discover\/sets\/[^/?#]+/i.test(pageUrl || '')
+          ? 'No tracks found on this generated playlist'
+          : 'no tracks found on this page');
+      showMergeToast(msg);
+      return;
+    }
     state.skipCounts = {};
     state.roundStarts = {};
     state.active = true;
@@ -20339,7 +21254,8 @@ function badges() {
     const existing = el.querySelector('.tss-badge');
     // Duplicate queue entries can refer to the same mounted SoundCloud row.
     if (existing && !stale.has(existing)) return;
-    const title = el.querySelector('.trackItem__trackTitle, .soundTitle__title, .sc-link-primary');
+    const title = el.querySelector('.trackItem__trackTitle, .soundTitle__title, .sc-link-primary')
+      || el.querySelector('.compactTrackListItem__trackTitle');
     if (!title) return;
 
     const cur = ti === currentTi;
@@ -20503,6 +21419,9 @@ function showStats() {
   closeEqualizer({ instant: true, restoreFocus: false });
   if (typeof closeCrossfadeCurveEditor === 'function') {
     closeCrossfadeCurveEditor({ instant: true, restoreFocus: false });
+  }
+  if (typeof closeSavePlaylistModal === 'function') {
+    closeSavePlaylistModal({ instant: true, restoreFocus: false });
   }
   if (typeof settleClosingModals === 'function') settleClosingModals();
 
@@ -20953,7 +21872,7 @@ function closeEqualizer(options) {
       document.activeElement?.blur?.();
     }
   }
-  const removeBackdrop = !document.getElementById('tss-cf-overlay');
+  const removeBackdrop = !document.getElementById('tss-cf-overlay') && !document.getElementById('tss-save-playlist-overlay');
   if (typeof animateModalClose === 'function') {
     animateModalClose(overlay, removeBackdrop, plainOpts || {});
   } else {
@@ -21000,6 +21919,9 @@ function showEqualizer() {
   const opener = document.activeElement;
   if (typeof closeCrossfadeCurveEditor === 'function') {
     closeCrossfadeCurveEditor({ instant: true, restoreFocus: false });
+  }
+  if (typeof closeSavePlaylistModal === 'function') {
+    closeSavePlaylistModal({ instant: true, restoreFocus: false });
   }
   const statsOverlay = document.getElementById('tss-stats-overlay');
   if (statsOverlay) {
@@ -21597,7 +22519,7 @@ function closeCrossfadeCurveEditor(options) {
       document.activeElement?.blur?.();
     }
   }
-  const removeBackdrop = !document.getElementById('tss-eq-overlay');
+  const removeBackdrop = !document.getElementById('tss-eq-overlay') && !document.getElementById('tss-save-playlist-overlay');
   if (typeof animateModalClose === 'function') {
     animateModalClose(overlay, removeBackdrop, plainOpts || {});
   } else {
@@ -21614,6 +22536,9 @@ function showCrossfadeCurveEditor() {
   if (existing) { closeCrossfadeCurveEditor(); return; }
   const opener = document.activeElement;
   closeEqualizer({ instant: true, restoreFocus: false });
+  if (typeof closeSavePlaylistModal === 'function') {
+    closeSavePlaylistModal({ instant: true, restoreFocus: false });
+  }
   const statsOverlay = document.getElementById('tss-stats-overlay');
   if (statsOverlay) {
     if (typeof statsOverlay._tssClose === 'function') statsOverlay._tssClose({ instant: true, restoreFocus: false });
@@ -22036,6 +22961,483 @@ function showCrossfadeCurveEditor() {
   overlay.querySelector('#tss-cf-close').focus({ preventScroll: true });
 }
 
+function hasActiveSaveableTracks() {
+  if (!state?.active || !Array.isArray(state?.meta) || !state.meta.length) return false;
+  const metas = state.meta;
+  const isSaveable = ti => Number.isInteger(ti) && ti >= 0 && ti < metas.length
+    && (typeof isTrackMetaValidForPlaylistSave === 'function'
+      ? isTrackMetaValidForPlaylistSave(metas[ti], ti)
+      : Boolean(metas[ti] && !metas[ti].unavailable && !metas[ti].removedFromPlaylist));
+  if (Array.isArray(state.history) && state.history.some(isSaveable)) return true;
+  const rawPos = Number(state.pos);
+  const pos = Number.isInteger(rawPos) && rawPos >= 0 ? rawPos : 0;
+  if (Array.isArray(state.queue)) {
+    for (let i = pos; i < state.queue.length; i++) {
+      if (isSaveable(state.queue[i])) return true;
+    }
+  }
+  if (Array.isArray(state.playNext) && state.playNext.some(isSaveable)) return true;
+  return false;
+}
+
+function syncSavePlaylistButton() {
+  const btn = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+    ? document.getElementById('tss-save-playlist-btn')
+    : null;
+  if (!btn) return;
+  const enabled = hasActiveSaveableTracks();
+  const nextDisabled = !enabled;
+  const nextTitle = enabled
+    ? 'Save queue as SoundCloud playlist'
+    : 'Start shuffle with active tracks to save a playlist';
+  if (btn.disabled !== nextDisabled) {
+    btn.disabled = nextDisabled;
+    if (nextDisabled) btn.setAttribute?.('disabled', '');
+    else btn.removeAttribute?.('disabled');
+  }
+  if (btn.title !== nextTitle) btn.title = nextTitle;
+  const ariaDisabled = nextDisabled ? 'true' : 'false';
+  if (btn.getAttribute?.('aria-disabled') !== ariaDisabled) {
+    btn.setAttribute?.('aria-disabled', ariaDisabled);
+  }
+}
+
+function closeSavePlaylistModal(options) {
+  const overlay = typeof document !== 'undefined' ? document.getElementById('tss-save-playlist-overlay') : null;
+  if (!overlay) {
+    const plainOpts = options && typeof options === 'object' && typeof options.type !== 'string' ? options : null;
+    const removeBackdrop = !document?.getElementById?.('tss-eq-overlay') && !document?.getElementById?.('tss-cf-overlay');
+    if (removeBackdrop && typeof animateModalClose === 'function') {
+      animateModalClose(null, true, plainOpts || {});
+    }
+    return;
+  }
+  if (typeof overlay._tssClose === 'function') {
+    overlay._tssClose(options);
+    return;
+  }
+  overlay.remove();
+}
+
+function openSavePlaylistModal() {
+  const existing = document.getElementById('tss-save-playlist-overlay');
+  if (existing) {
+    closeSavePlaylistModal();
+    return;
+  }
+  const opener = document.activeElement;
+  if (typeof closeEqualizer === 'function') {
+    closeEqualizer({ instant: true, restoreFocus: false });
+  }
+  if (typeof closeCrossfadeCurveEditor === 'function') {
+    closeCrossfadeCurveEditor({ instant: true, restoreFocus: false });
+  }
+  const statsOverlay = document.getElementById('tss-stats-overlay');
+  if (statsOverlay) {
+    if (typeof statsOverlay._tssClose === 'function') statsOverlay._tssClose({ instant: true, restoreFocus: false });
+    else statsOverlay.remove();
+  }
+  if (typeof settleClosingModals === 'function') settleClosingModals();
+
+  let backdrop = document.getElementById('tss-modal-backdrop');
+  const backdropCreated = !backdrop;
+  if (!backdrop) {
+    backdrop = document.createElement('div');
+    backdrop.id = 'tss-modal-backdrop';
+    backdrop.className = 'tss-modal-backdrop';
+    document.body.appendChild(backdrop);
+  }
+
+  const overlay = document.createElement('div');
+  overlay.id = 'tss-save-playlist-overlay';
+  overlay.className = 'tss-modal-surface';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-labelledby', 'tss-save-playlist-title');
+  overlay.innerHTML = `
+    <div class="tss-eq-head">
+      <div>
+        <div class="tss-eq-kicker">True Shuffle</div>
+        <div id="tss-save-playlist-title" class="tss-eq-title">Save as SoundCloud playlist</div>
+      </div>
+      <div class="tss-eq-head-actions">
+        <button id="tss-save-playlist-close" class="tss-stats-close" type="button" aria-label="Close save playlist dialog">${SVG.close}</button>
+      </div>
+    </div>
+    <div class="tss-save-body">
+      <label class="tss-save-field" for="tss-save-playlist-name">
+        <span>Playlist name</span>
+        <input id="tss-save-playlist-name" type="text" maxlength="200" autocomplete="off" placeholder="True Shuffle · Mixed Queue">
+      </label>
+      <div class="tss-save-group">
+        <span id="tss-save-order-label" class="tss-save-label">Track order</span>
+        <div class="tss-save-segmented" role="radiogroup" aria-labelledby="tss-save-order-label">
+          <button id="tss-save-order-merged" class="tss-save-seg-btn" type="button" role="radio" data-order="merged" data-active="true" aria-checked="true">Merged order</button>
+          <button id="tss-save-order-shuffled" class="tss-save-seg-btn" type="button" role="radio" data-order="shuffled" data-active="false" aria-checked="false">Current shuffled order</button>
+        </div>
+      </div>
+      <div class="tss-save-group">
+        <span id="tss-save-visibility-label" class="tss-save-label">Visibility</span>
+        <div class="tss-save-segmented" role="radiogroup" aria-labelledby="tss-save-visibility-label">
+          <button id="tss-save-vis-private" class="tss-save-seg-btn" type="button" role="radio" data-sharing="private" data-active="true" aria-checked="true">Private</button>
+          <button id="tss-save-vis-public" class="tss-save-seg-btn" type="button" role="radio" data-sharing="public" data-active="false" aria-checked="false">Public</button>
+        </div>
+      </div>
+      <label class="tss-eq-safety tss-save-check-row" for="tss-save-dedupe">
+        <span><strong>Remove duplicates</strong><small>Keep first occurrence when tracks overlap across playlists</small></span>
+        <input id="tss-save-dedupe" type="checkbox" checked>
+      </label>
+      <div id="tss-save-summary" class="tss-save-summary" aria-live="polite">
+        <span id="tss-save-summary-text"></span>
+        <span id="tss-save-limit-badge" class="tss-save-limit-badge" hidden></span>
+      </div>
+      <div id="tss-save-status" role="status" aria-live="polite" hidden></div>
+      <div id="tss-save-success" hidden>
+        <div class="tss-save-success-kicker">Saved to SoundCloud</div>
+        <div id="tss-save-success-title"></div>
+        <div id="tss-save-success-meta"></div>
+        <a id="tss-save-open-link" class="tss-save-open-link" target="_blank" rel="noopener noreferrer" hidden>Open playlist</a>
+      </div>
+      <div class="tss-save-actions">
+        <button id="tss-save-cancel-btn" type="button">Cancel</button>
+        <button id="tss-save-submit-btn" type="button">Save playlist</button>
+        <button id="tss-save-done-btn" type="button" hidden>Done</button>
+      </div>
+    </div>
+  `;
+
+  const setHidden = (el, hide) => {
+    if (!el) return;
+    el.hidden = Boolean(hide);
+    if (hide) el.setAttribute?.('hidden', '');
+    else el.removeAttribute?.('hidden');
+  };
+  const setDisabled = (el, disabled) => {
+    if (!el) return;
+    el.disabled = Boolean(disabled);
+    if (disabled) el.setAttribute?.('disabled', '');
+    else el.removeAttribute?.('disabled');
+  };
+
+  document.body.appendChild(overlay);
+  const closeBtn = overlay.querySelector('#tss-save-playlist-close');
+  const nameInput = overlay.querySelector('#tss-save-playlist-name');
+  const orderMergedBtn = overlay.querySelector('#tss-save-order-merged');
+  const orderShuffledBtn = overlay.querySelector('#tss-save-order-shuffled');
+  const visPrivateBtn = overlay.querySelector('#tss-save-vis-private');
+  const visPublicBtn = overlay.querySelector('#tss-save-vis-public');
+  const dedupeCheckbox = overlay.querySelector('#tss-save-dedupe');
+  const summaryText = overlay.querySelector('#tss-save-summary-text');
+  const limitBadge = overlay.querySelector('#tss-save-limit-badge');
+  const statusEl = overlay.querySelector('#tss-save-status');
+  const successCard = overlay.querySelector('#tss-save-success');
+  const successTitle = overlay.querySelector('#tss-save-success-title');
+  const successMeta = overlay.querySelector('#tss-save-success-meta');
+  const openLink = overlay.querySelector('#tss-save-open-link');
+  const cancelBtn = overlay.querySelector('#tss-save-cancel-btn');
+  const submitBtn = overlay.querySelector('#tss-save-submit-btn');
+  const doneBtn = overlay.querySelector('#tss-save-done-btn');
+
+  nameInput.value = typeof defaultSavedPlaylistTitle === 'function'
+    ? defaultSavedPlaylistTitle()
+    : 'True Shuffle · Mixed Queue';
+  dedupeCheckbox.checked = true;
+
+  let selectedOrder = 'merged';
+  let selectedSharing = 'private';
+  let saving = false;
+  let saved = false;
+  let closed = false;
+  let activeSaveAbort = null;
+
+  const setStatus = (tone, message) => {
+    if (!statusEl) return;
+    const text = String(message || '').trim();
+    statusEl.textContent = text;
+    if (!text) {
+      delete statusEl.dataset.tone;
+      statusEl.setAttribute?.('role', 'status');
+      setHidden(statusEl, true);
+      return;
+    }
+    statusEl.dataset.tone = tone === 'error' ? 'error' : 'info';
+    statusEl.setAttribute?.('role', tone === 'error' ? 'alert' : 'status');
+    setHidden(statusEl, false);
+  };
+
+  const syncRadioPair = (firstBtn, secondBtn, firstActive) => {
+    if (firstBtn) {
+      firstBtn.dataset.active = String(firstActive);
+      firstBtn.setAttribute?.('aria-checked', String(firstActive));
+    }
+    if (secondBtn) {
+      secondBtn.dataset.active = String(!firstActive);
+      secondBtn.setAttribute?.('aria-checked', String(!firstActive));
+    }
+  };
+
+  const updateSummary = () => {
+    const preview = typeof collectQueueTracksForPlaylistSave === 'function'
+      ? collectQueueTracksForPlaylistSave({
+        order: selectedOrder,
+        deduplicate: Boolean(dedupeCheckbox?.checked),
+      })
+      : { metas: [], totalCount: 0, uniqueCount: 0, duplicatesRemoved: 0, cappedCount: 0, truncatedCount: 0 };
+    if (!preview.totalCount) {
+      summaryText.textContent = '0 tracks available in active session';
+      limitBadge.textContent = '';
+      setHidden(limitBadge, true);
+    } else if (preview.truncatedCount > 0) {
+      const dupPart = preview.duplicatesRemoved > 0
+        ? ` · ${preview.duplicatesRemoved} duplicate${preview.duplicatesRemoved === 1 ? '' : 's'} removed`
+        : '';
+      summaryText.textContent = `${preview.uniqueCount} track${preview.uniqueCount === 1 ? '' : 's'}${dupPart}`;
+      limitBadge.textContent = `First ${SOUNDCLOUD_PLAYLIST_TRACK_LIMIT} of ${preview.uniqueCount} tracks will be saved`;
+      setHidden(limitBadge, false);
+    } else {
+      const dupPart = preview.duplicatesRemoved > 0
+        ? ` · ${preview.duplicatesRemoved} duplicate${preview.duplicatesRemoved === 1 ? '' : 's'} removed`
+        : '';
+      summaryText.textContent = `${preview.cappedCount} track${preview.cappedCount === 1 ? '' : 's'}${dupPart}`;
+      limitBadge.textContent = '';
+      setHidden(limitBadge, true);
+    }
+    if (!saving && !saved) {
+      setDisabled(submitBtn, preview.cappedCount === 0);
+    }
+    return preview;
+  };
+
+  const setFormControlsDisabled = disabled => {
+    setDisabled(nameInput, disabled);
+    setDisabled(orderMergedBtn, disabled);
+    setDisabled(orderShuffledBtn, disabled);
+    setDisabled(visPrivateBtn, disabled);
+    setDisabled(visPublicBtn, disabled);
+    setDisabled(dedupeCheckbox, disabled);
+    setDisabled(submitBtn, disabled);
+  };
+
+  const setOrder = nextOrder => {
+    if (saving || saved) return;
+    selectedOrder = nextOrder === 'shuffled' ? 'shuffled' : 'merged';
+    syncRadioPair(orderMergedBtn, orderShuffledBtn, selectedOrder === 'merged');
+    if (statusEl?.dataset?.tone === 'error') setStatus('', '');
+    updateSummary();
+  };
+
+  const setSharing = nextSharing => {
+    if (saving || saved) return;
+    selectedSharing = nextSharing === 'public' ? 'public' : 'private';
+    syncRadioPair(visPrivateBtn, visPublicBtn, selectedSharing === 'private');
+    if (statusEl?.dataset?.tone === 'error') setStatus('', '');
+  };
+
+  orderMergedBtn.onclick = () => setOrder('merged');
+  orderShuffledBtn.onclick = () => setOrder('shuffled');
+  visPrivateBtn.onclick = () => setSharing('private');
+  visPublicBtn.onclick = () => setSharing('public');
+
+  const wireRadioArrows = (firstBtn, secondBtn, onFirst, onSecond) => {
+    const handle = (btn, otherBtn, activateOther) => {
+      if (!btn) return;
+      btn.onkeydown = event => {
+        if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+        event.preventDefault?.();
+        activateOther();
+        otherBtn?.focus?.({ preventScroll: true });
+      };
+    };
+    handle(firstBtn, secondBtn, onSecond);
+    handle(secondBtn, firstBtn, onFirst);
+  };
+  wireRadioArrows(orderMergedBtn, orderShuffledBtn, () => setOrder('merged'), () => setOrder('shuffled'));
+  wireRadioArrows(visPrivateBtn, visPublicBtn, () => setSharing('private'), () => setSharing('public'));
+
+  dedupeCheckbox.onchange = () => {
+    if (saving || saved) return;
+    if (statusEl?.dataset?.tone === 'error') setStatus('', '');
+    updateSummary();
+  };
+  nameInput.oninput = () => {
+    if (statusEl?.dataset?.tone === 'error') setStatus('', '');
+  };
+
+  const close = options => {
+    if (closed) return;
+    closed = true;
+    if (activeSaveAbort) {
+      try { activeSaveAbort.abort(); } catch (_) {}
+      activeSaveAbort = null;
+    }
+    if (overlay._onKeydown) document.removeEventListener('keydown', overlay._onKeydown);
+    overlay._onKeydown = null;
+    overlay._tssClose = null;
+    const savedOpener = overlay._opener;
+    overlay._opener = null;
+    overlay.onkeydown = null;
+    const plainOpts = options && typeof options === 'object' && typeof options.type !== 'string' ? options : null;
+    if (plainOpts?.restoreFocus !== false) {
+      const fallbackBtn = document.getElementById('tss-save-playlist-btn');
+      const target = savedOpener && savedOpener !== document.body && savedOpener.isConnected
+          && !savedOpener.hidden && !savedOpener.closest?.('[hidden]') && !savedOpener.closest?.('[inert]')
+        ? savedOpener
+        : (fallbackBtn?.isConnected && !fallbackBtn.closest?.('[hidden]') ? fallbackBtn : null);
+      if (target && typeof target.focus === 'function') {
+        target.focus({ preventScroll: true });
+      } else if (overlay.contains?.(document.activeElement)) {
+        document.activeElement?.blur?.();
+      }
+    }
+    const removeBackdrop = !document.getElementById('tss-eq-overlay') && !document.getElementById('tss-cf-overlay');
+    if (typeof animateModalClose === 'function') {
+      animateModalClose(overlay, removeBackdrop, plainOpts || {});
+    } else {
+      overlay.remove();
+      if (removeBackdrop) {
+        const curBackdrop = document.getElementById('tss-modal-backdrop');
+        if (curBackdrop) { curBackdrop.onclick = null; curBackdrop.remove(); }
+      }
+    }
+  };
+  overlay._opener = opener;
+  overlay._tssClose = close;
+
+  const submitSave = async () => {
+    if (saving || saved || closed) return;
+    const enteredTitle = String(nameInput.value ?? '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, 200);
+    if (!enteredTitle) {
+      setStatus('error', 'Enter a playlist name.');
+      nameInput.focus?.({ preventScroll: true });
+      return;
+    }
+    const preview = updateSummary();
+    if (!preview.cappedCount) {
+      setStatus('error', 'No tracks available to save.');
+      return;
+    }
+
+    saving = true;
+    setFormControlsDisabled(true);
+    submitBtn.textContent = 'Saving…';
+    setStatus('info', 'Saving playlist to SoundCloud…');
+    activeSaveAbort = typeof AbortController === 'function' ? new AbortController() : null;
+
+    const result = await saveQueueAsSoundCloudPlaylist({
+      title: enteredTitle,
+      sharing: selectedSharing,
+      order: selectedOrder,
+      deduplicate: Boolean(dedupeCheckbox.checked),
+      signal: activeSaveAbort?.signal || null,
+    });
+
+    if (closed) return;
+    saving = false;
+    activeSaveAbort = null;
+    submitBtn.textContent = 'Save playlist';
+
+    if (!result?.ok) {
+      setFormControlsDisabled(false);
+      updateSummary();
+      setStatus('error', result?.error || 'Could not save playlist to SoundCloud.');
+      return;
+    }
+
+    saved = true;
+    setStatus('', '');
+    setFormControlsDisabled(true);
+    successTitle.textContent = result.playlist?.title || enteredTitle;
+    const visLabel = (result.playlist?.sharing || selectedSharing) === 'public' ? 'Public' : 'Private';
+    const countLabel = `${result.savedCount} track${result.savedCount === 1 ? '' : 's'}`;
+    const skipLabel = result.skippedCount > 0 ? ` · ${result.skippedCount} skipped` : '';
+    successMeta.textContent = `${visLabel} · ${countLabel}${skipLabel}`;
+    const safeUrl = typeof safeSoundCloudPlaylistUrl === 'function'
+      ? safeSoundCloudPlaylistUrl(result.playlist?.permalinkUrl || '')
+      : '';
+    if (safeUrl) {
+      openLink.setAttribute('href', safeUrl);
+      openLink.href = safeUrl;
+      setHidden(openLink, false);
+    } else {
+      openLink.removeAttribute?.('href');
+      setHidden(openLink, true);
+    }
+    setHidden(successCard, false);
+    setHidden(cancelBtn, true);
+    setHidden(submitBtn, true);
+    setHidden(doneBtn, false);
+    setDisabled(doneBtn, false);
+    (safeUrl ? openLink : doneBtn).focus?.({ preventScroll: true });
+  };
+
+  nameInput.onkeydown = event => {
+    if (event.key === 'Enter') {
+      event.preventDefault?.();
+      void submitSave();
+    }
+  };
+  submitBtn.onclick = () => submitSave();
+  cancelBtn.onclick = close;
+  doneBtn.onclick = close;
+  closeBtn.onclick = close;
+  backdrop.onclick = close;
+
+  const getFocusable = () => {
+    const candidates = Array.from(overlay.querySelectorAll('button, input, a'));
+    return candidates.filter(el => {
+      if (!el || el.disabled || el.hidden) return false;
+      if (el.getAttribute?.('hidden') !== null || el.getAttribute?.('disabled') !== null) return false;
+      if (el.tabIndex === -1) return false;
+      if (el.tagName === 'A' && !el.getAttribute?.('href') && !el.href) return false;
+      if (typeof el.closest === 'function' && el.closest('[hidden]')) return false;
+      return true;
+    });
+  };
+
+  overlay.onkeydown = event => {
+    if (event.key !== 'Escape' && event.key !== 'Tab') {
+      event.stopPropagation?.();
+    }
+  };
+  overlay._onKeydown = event => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close();
+      return;
+    }
+    if (event.key === 'Tab') {
+      const focusables = getFocusable();
+      if (!focusables.length) {
+        event.preventDefault?.();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !overlay.contains?.(active)) {
+          event.preventDefault?.();
+          last.focus?.({ preventScroll: true });
+        }
+      } else if (active === last || !overlay.contains?.(active)) {
+        event.preventDefault?.();
+        first.focus?.({ preventScroll: true });
+      }
+    }
+  };
+  document.addEventListener('keydown', overlay._onKeydown);
+
+  if (typeof animateModalOpen === 'function') animateModalOpen(overlay, backdropCreated ? backdrop : null);
+  updateSummary();
+  nameInput.focus?.({ preventScroll: true });
+  nameInput.select?.();
+}
+
 function applyVisualEffects(documentLike = document) {
   const root = documentLike?.documentElement;
   if (!root) return;
@@ -22050,7 +23452,7 @@ function applyVisualEffects(documentLike = document) {
       stopCrossfadePreview();
     }
     if (typeof settleClosingModals === 'function') settleClosingModals(documentLike);
-    for (const id of ['tss-eq-overlay', 'tss-cf-overlay', 'tss-stats-overlay', 'tss-modal-backdrop']) {
+    for (const id of ['tss-eq-overlay', 'tss-cf-overlay', 'tss-stats-overlay', 'tss-save-playlist-overlay', 'tss-modal-backdrop']) {
       const modalEl = documentLike.getElementById(id);
       if (!modalEl) continue;
       if (modalEl._tssModalTimer != null) {
@@ -22635,7 +24037,7 @@ function mkHub() {
     const s = document.createElement('style');
     s.id = 'tss-hub-style';
     s.textContent = `
-      #tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers {
+      #tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers {
         --tss-a:#aebaf3;--tss-ar:174;--tss-ag:186;--tss-ab:243;
         --tss-glass-base:rgba(9,10,12,.98);
         --tss-glass-surface:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,0) 40%),var(--tss-glass-base);
@@ -22645,18 +24047,18 @@ function mkHub() {
         --tss-glass-shadow:inset 0 1px 0 rgba(255,255,255,.08),inset 0 0 0 1px rgba(255,255,255,.025),inset 0 -1px 0 rgba(0,0,0,.18),0 1px 2px rgba(0,0,0,.42),0 4px 10px rgba(0,0,0,.26),0 12px 24px rgba(0,0,0,.22),0 24px 48px rgba(0,0,0,.22);
       }
       @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-        #tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers {
+        #tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers {
           --tss-glass-base:rgba(9,10,12,.54);
           --tss-glass-filter:blur(20px);
         }
       }
-      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) {
+      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) {
         --tss-glass-base:rgba(9,10,12,.98);--tss-glass-filter:none;
       }
-      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers,#tss-modal-backdrop,.tss-modal-backdrop,#tss-debug-overlay,#tss-debug-help-overlay),
-      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers,#tss-modal-backdrop,.tss-modal-backdrop,#tss-debug-overlay,#tss-debug-help-overlay) *,
-      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) *::before,
-      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) *::after {
+      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers,#tss-modal-backdrop,.tss-modal-backdrop,#tss-debug-overlay,#tss-debug-help-overlay),
+      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers,#tss-modal-backdrop,.tss-modal-backdrop,#tss-debug-overlay,#tss-debug-help-overlay) *,
+      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) *::before,
+      :root[data-tss-reduce-visual-effects="true"] :is(#tss-hub,#tss-sidebar,#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-stats-overlay,.tss-modal-surface,.tss-stats-surface,#tss-ctx,.tss-debug-dialog,#tss-inline-pip,#tss-merge-toast,#tss-update-providers) *::after {
         transition:none!important;animation:none!important;scroll-behavior:auto!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;
       }
       :root[data-tss-reduce-visual-effects="true"] .tss-hub-btn:active { transform:none!important; }
@@ -23133,15 +24535,15 @@ function mkHub() {
       #tss-sidebar[data-layout="narrow"] #tss-sidebar-list { flex:1 0 100px; }
 
       .tss-side-head { padding:10px 12px 8px;border-bottom:1px solid var(--tss-line);flex-shrink:0; }
-      .tss-side-titlebar { display:flex;align-items:center;gap:6px;margin-bottom:6px; }
-      .tss-side-title { color:rgba(255,255,255,0.94);font-size:13px;font-weight:650;letter-spacing:-.01em; }
+      .tss-side-titlebar { display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-bottom:6px; }
+      .tss-side-title { color:rgba(255,255,255,0.94);font-size:13px;font-weight:650;letter-spacing:-.01em;margin-right:auto; }
       .tss-side-action {
-        display:flex;align-items:center;justify-content:center;gap:7px;min-height:34px;padding:0 11px;
+        display:flex;align-items:center;justify-content:center;gap:5px;min-height:30px;padding:0 9px;
         border:1px solid rgba(204,218,255,.10);border-radius:8px;background:var(--tss-glass-inset);
-        color:rgba(255,255,255,.74);cursor:pointer;font-size:10px;font-weight:600;letter-spacing:.02em;
+        color:rgba(255,255,255,.74);cursor:pointer;font-size:10px;font-weight:600;letter-spacing:.02em;white-space:nowrap;
         transition:color .18s,border-color .18s,background .18s;
       }
-      .tss-side-action:hover { color:#fff;border-color:rgba(255,255,255,.2);background:rgba(255,255,255,.07); }
+      .tss-side-action:hover:not(:disabled) { color:#fff;border-color:rgba(255,255,255,.2);background:rgba(255,255,255,.07); }
       .tss-side-tabs { display:flex;align-items:center;gap:24px;border-bottom:1px solid rgba(255,255,255,.07); }
       .tss-side-tab {
         border:0;background:transparent;color:rgba(255,255,255,.32);padding:0 0 10px;cursor:pointer;
@@ -23158,12 +24560,13 @@ function mkHub() {
       #tss-tab-queue[data-active="true"],#tss-tab-history[data-active="true"] {
         color:var(--tss-a,#aebaf3) !important;border-bottom-color:var(--tss-a,#aebaf3) !important;
       }
-      #tss-merge-btn {
-        color:rgba(255,255,255,.74) !important;display:flex !important;align-items:center;justify-content:center;
+      #tss-merge-btn,#tss-save-playlist-btn {
+        color:rgba(255,255,255,.74) !important;display:flex !important;align-items:center;justify-content:center;gap:5px;
         min-height:30px;padding:0 9px !important;border:1px solid rgba(255,255,255,.09);border-radius:8px !important;
-        background:rgba(255,255,255,.025) !important;cursor:pointer;transition:color .18s,border-color .18s,background .18s;
+        background:rgba(255,255,255,.025) !important;cursor:pointer;white-space:nowrap;transition:color .18s,border-color .18s,background .18s;
       }
-      #tss-merge-btn:hover { color:#fff !important;border-color:rgba(255,255,255,.18);background:rgba(255,255,255,.065) !important; }
+      #tss-merge-btn:hover,#tss-save-playlist-btn:hover:not(:disabled) { color:#fff !important;border-color:rgba(255,255,255,.18);background:rgba(255,255,255,.065) !important; }
+      #tss-save-playlist-btn:disabled { opacity:.42 !important;cursor:not-allowed; }
       .tss-side-searchwrap { position:relative;margin-top:13px; }
       .tss-side-searchicon { position:absolute;left:11px;top:50%;transform:translateY(-50%);color:rgba(255,255,255,.65);pointer-events:none;display:flex; }
       #tss-search { width:100% !important;box-sizing:border-box !important;background:var(--tss-glass-inset) !important;border:1px solid rgba(204,218,255,.10) !important;border-radius:9px !important;color:#dedede !important;font-size:11px !important;padding:9px 11px !important;outline:none !important;font-family:-apple-system,'Segoe UI',system-ui,sans-serif !important;transition:border-color .18s,background .18s !important; }
@@ -23299,7 +24702,36 @@ function mkHub() {
       .tss-eq-footer { display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:11px;color:rgba(255,255,255,.72);font-size:10px;font-weight:500;letter-spacing:.01em; }
       #tss-eq-reset,#tss-cf-reset { height:30px;padding:0 13px;border:1px solid rgba(255,255,255,.16);border-radius:8px;background:transparent;color:rgba(255,255,255,.68);cursor:pointer;font:700 9px/1 -apple-system,'Segoe UI',system-ui,sans-serif;transition:color .18s,border-color .18s,background .18s; }
       #tss-eq-reset:hover,#tss-cf-reset:hover { color:#fff;border-color:rgba(255,255,255,.34);background:rgba(255,255,255,.055); }
-      @media (max-width:520px) { #tss-eq-overlay,#tss-cf-overlay,.tss-modal-surface { width:calc(100vw - 20px); } .tss-eq-body { padding-inline:10px; } .tss-eq-head { padding-inline:12px; } .tss-eq-preset { padding-inline:9px; } }
+      @media (max-width:520px) { #tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,.tss-modal-surface { width:calc(100vw - 20px); } .tss-eq-body,.tss-save-body { padding-inline:12px; } .tss-eq-head { padding-inline:12px; } .tss-eq-preset { padding-inline:9px; } }
+      #tss-save-playlist-overlay { width:440px; }
+      .tss-save-body { position:relative;padding:15px 18px 18px;display:grid;gap:13px; }
+      .tss-save-field { display:grid;gap:6px;min-width:0; }
+      .tss-save-field span { color:rgba(255,255,255,.78);font-size:11px;font-weight:600;letter-spacing:.01em; }
+      #tss-save-playlist-name { width:100%;height:36px;box-sizing:border-box;padding:0 11px;border:1px solid rgba(255,255,255,.14);border-radius:9px;background:rgba(0,0,0,.22);color:#f3f4f8;outline:none;font:500 12px/1 -apple-system,'Segoe UI',system-ui,sans-serif;-webkit-user-select:text !important;user-select:text !important; }
+      #tss-save-playlist-name:focus { border-color:var(--tss-a,#aebaf3);box-shadow:0 0 0 2px rgba(174,186,243,.16); }
+      .tss-save-group { display:grid;gap:6px;min-width:0; }
+      .tss-save-label { color:rgba(255,255,255,.72);font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase; }
+      .tss-save-segmented { display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:3px;border:1px solid rgba(255,255,255,.09);border-radius:10px;background:rgba(0,0,0,.18); }
+      .tss-save-seg-btn { height:31px;padding:0 10px;border:1px solid transparent;border-radius:7px;background:transparent;color:rgba(255,255,255,.7);cursor:pointer;font:600 11px/1 -apple-system,'Segoe UI',system-ui,sans-serif;transition:color .16s,border-color .16s,background .16s; }
+      .tss-save-seg-btn:hover:not(:disabled) { color:#fff;background:rgba(255,255,255,.05); }
+      .tss-save-seg-btn[data-active="true"] { color:#fff;border-color:rgba(174,186,243,.58);background:rgba(174,186,243,.16); }
+      .tss-save-check-row { padding:2px 2px 0; }
+      .tss-save-summary { display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:9px 11px;border:1px solid rgba(255,255,255,.08);border-radius:10px;background:rgba(255,255,255,.03);font-size:11px;color:rgba(255,255,255,.86);font-variant-numeric:tabular-nums; }
+      .tss-save-limit-badge { padding:3px 8px;border-radius:999px;border:1px solid rgba(255,193,94,.42);background:rgba(255,193,94,.12);color:#ffd285;font-size:10px;font-weight:650; }
+      #tss-save-status { padding:9px 11px;border-radius:9px;font-size:11px;line-height:1.45;word-break:break-word; }
+      #tss-save-status[data-tone="error"] { border:1px solid rgba(255,112,96,.38);background:rgba(255,96,80,.11);color:#ffb2a8; }
+      #tss-save-status[data-tone="info"] { border:1px solid rgba(174,186,243,.28);background:rgba(174,186,243,.09);color:#dbe2ff; }
+      #tss-save-success { display:grid;gap:8px;padding:12px;border:1px solid rgba(130,226,174,.32);background:rgba(104,210,152,.09);border-radius:11px; }
+      .tss-save-success-kicker { color:#8ee8b6;font-size:10px;font-weight:750;letter-spacing:.08em;text-transform:uppercase; }
+      #tss-save-success-title { color:#fff;font-size:14px;font-weight:680;word-break:break-word; }
+      #tss-save-success-meta { color:rgba(255,255,255,.76);font-size:11px; }
+      .tss-save-open-link { justify-self:start;display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid rgba(174,186,243,.52);background:rgba(174,186,243,.16);color:#fff;font-size:11px;font-weight:650;text-decoration:none;transition:background .16s,border-color .16s; }
+      .tss-save-open-link:hover { background:rgba(174,186,243,.26);border-color:var(--tss-a,#aebaf3); }
+      .tss-save-actions { display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:2px; }
+      #tss-save-cancel-btn { height:34px;padding:0 14px;border:1px solid rgba(255,255,255,.14);border-radius:9px;background:rgba(255,255,255,.04);color:rgba(255,255,255,.78);cursor:pointer;font:600 11px/1 -apple-system,'Segoe UI',system-ui,sans-serif;transition:color .16s,border-color .16s,background .16s; }
+      #tss-save-cancel-btn:hover { color:#fff;border-color:rgba(255,255,255,.26);background:rgba(255,255,255,.08); }
+      #tss-save-submit-btn,#tss-save-done-btn { height:34px;padding:0 16px;border:1px solid var(--tss-a,#aebaf3);border-radius:9px;background:var(--tss-a,#aebaf3);color:#101522;cursor:pointer;font:700 11px/1 -apple-system,'Segoe UI',system-ui,sans-serif;transition:filter .16s,opacity .16s; }
+      #tss-save-submit-btn:hover:not(:disabled),#tss-save-done-btn:hover { filter:brightness(1.06); }
 
       #tss-stats-overlay,.tss-stats-surface {
         color:#eeeeee;background:var(--tss-glass-surface,#080b12) !important;
@@ -23337,12 +24769,12 @@ function mkHub() {
       .tss-stats-reset { width:100%;margin-top:15px;border:0;background:transparent;color:rgba(255,255,255,.7);padding:7px;cursor:pointer;font-size:10px;font-family:-apple-system,'Segoe UI',system-ui,sans-serif;transition:color .18s; }
       .tss-stats-reset:hover { color:rgba(255,255,255,.62); }
       .tss-stats-reset:focus-visible { outline:2px solid var(--tss-a,#aebaf3);outline-offset:2px;border-radius:6px; }
-      #tss-sidebar button:focus-visible,#tss-eq-overlay button:focus-visible,#tss-cf-overlay button:focus-visible,#tss-stats-overlay button:focus-visible,.tss-debug-dialog button:focus-visible {
+      #tss-sidebar button:focus-visible,#tss-eq-overlay button:focus-visible,#tss-cf-overlay button:focus-visible,#tss-save-playlist-overlay button:focus-visible,#tss-save-playlist-overlay a:focus-visible,#tss-save-playlist-overlay input:focus-visible,#tss-stats-overlay button:focus-visible,.tss-debug-dialog button:focus-visible {
         outline:2px solid #d9dfe7;outline-offset:2px;
       }
-      #tss-hub button:disabled,#tss-sidebar button:disabled,#tss-eq-overlay button:disabled,#tss-cf-overlay button:disabled { opacity:.5;cursor:not-allowed; }
-      #tss-search::placeholder,#tss-eq-save-name::placeholder,#tss-cf-save-name::placeholder { color:#aeb5bf;opacity:1; }
-      #tss-hub ::selection,#tss-sidebar ::selection,#tss-eq-overlay ::selection,#tss-cf-overlay ::selection { background:rgba(174,186,243,.3);color:#fff; }
+      #tss-hub button:disabled,#tss-sidebar button:disabled,#tss-eq-overlay button:disabled,#tss-cf-overlay button:disabled,#tss-save-playlist-overlay button:disabled { opacity:.5;cursor:not-allowed; }
+      #tss-search::placeholder,#tss-eq-save-name::placeholder,#tss-cf-save-name::placeholder,#tss-save-playlist-name::placeholder { color:#aeb5bf;opacity:1; }
+      #tss-hub ::selection,#tss-sidebar ::selection,#tss-eq-overlay ::selection,#tss-cf-overlay ::selection,#tss-save-playlist-overlay ::selection { background:rgba(174,186,243,.3);color:#fff; }
       #tss-sidebar-list { scrollbar-color:#555b64 transparent; }
       @media (max-width:360px) {
         #tss-hub-hdr { column-gap:6px;padding-left:10px;padding-right:10px; }
@@ -23903,7 +25335,7 @@ function mkHub() {
       else statsOverlay.remove();
       return;
     }
-    if (document.querySelector('#tss-eq-overlay,#tss-cf-overlay,#tss-debug-overlay,#tss-debug-help-overlay')) return;
+    if (document.querySelector('#tss-eq-overlay,#tss-cf-overlay,#tss-save-playlist-overlay,#tss-debug-overlay,#tss-debug-help-overlay')) return;
     if (state.sidebarOpen && document.getElementById('tss-sidebar')?.dataset.layout === 'narrow') {
       e.preventDefault();
       e.stopPropagation();
@@ -24053,6 +25485,8 @@ function updateHub() {
     }
     return;
   }
+
+  if (typeof syncSavePlaylistButton === 'function') syncSavePlaylistButton();
 
   const onDifferentPlaylist = active && isCollectionPage(location.href)
     && playlistBase(location.href) !== playlistBase(state.playlistUrl);
@@ -24465,8 +25899,8 @@ function mkSidebar() {
     <div class="tss-side-head">
       <div class="tss-side-titlebar">
         <span class="tss-side-title">Queue</span>
-        <span style="flex:1;"></span>
         <button id="tss-merge-btn" class="tss-side-action" type="button" title="Add current page to queue">${SVG.plus}<span>Merge playlist</span></button>
+        <button id="tss-save-playlist-btn" class="tss-side-action" type="button" aria-label="Save queue as SoundCloud playlist" title="Start shuffle with active tracks to save a playlist" disabled>${SVG.save}<span>Save</span></button>
         <button id="tss-sidebar-close" class="tss-side-action" type="button" aria-label="Close queue">Close queue</button>
       </div>
       <div class="tss-side-tabs" role="tablist" aria-label="Queue and history">
@@ -24501,6 +25935,9 @@ function mkSidebar() {
   });
 
   document.getElementById('tss-merge-btn').onclick  = () => mergeCurrentPage();
+  const savePlaylistBtn = document.getElementById('tss-save-playlist-btn');
+  if (savePlaylistBtn) savePlaylistBtn.onclick = () => openSavePlaylistModal();
+  if (typeof syncSavePlaylistButton === 'function') syncSavePlaylistButton();
   document.getElementById('tss-search').oninput     = e => renderList(e.target.value);
   document.getElementById('tss-search').onclick     = e => e.stopPropagation();
 
@@ -24929,6 +26366,7 @@ function renderList(filter, { prewarm = false } = {}) {
   if (!state.active || !state.queue.length) {
     list.innerHTML = `<div style="color:#b1b8c2;font-size:12px;padding:28px 18px;text-align:center;line-height:1.7;">start shuffle<br>to see the queue</div>`;
     if (count) count.textContent = '';
+    if (typeof syncSavePlaylistButton === 'function') syncSavePlaylistButton();
     return;
   }
 
@@ -25065,6 +26503,7 @@ function renderList(filter, { prewarm = false } = {}) {
   }
 
   refreshPlayBtn();
+  if (typeof syncSavePlaylistButton === 'function') syncSavePlaylistButton();
 }
 
 function renderHistory(filter = '') {
@@ -25305,6 +26744,9 @@ async function inject() {
     '.playlist__controls',
     '.userBadge__info',
     '.playlist__trackList',
+    '.systemPlaylistTrackList',
+    '.systemPlaylistDetails',
+    '.systemPlaylist',
     '.soundList',
     '.trackList',
   ];
@@ -25454,7 +26896,7 @@ function scheduleLiveQueueSync(delay = 250) {
 }
 
 function mutationChangesPlaylistTracks(records) {
-  const selector = '.trackList__item, .soundList__item, li.sc-list-item, [role="listitem"]';
+  const selector = '.trackList__item, .soundList__item, .systemPlaylistTrackList__item, .compactTrackList__item, li.sc-list-item, [role="listitem"]';
   const metaSelector = '.trackItem__trackTitle, .soundTitle__title, .playbackSoundBadge__titleLink, .trackItem__username, .soundTitle__username, .playbackSoundBadge__lightLink, .sc-artwork';
   for (const record of records) {
     if (record.type === 'characterData') {
@@ -25480,11 +26922,11 @@ function mutationChangesPlaylistTracks(records) {
 }
 
 const TSS_OWNED_MUTATION_IDS = new Set([
-  'tss-hub', 'tss-sidebar', 'tss-stats-overlay', 'tss-eq-overlay', 'tss-cf-overlay',
+  'tss-hub', 'tss-sidebar', 'tss-stats-overlay', 'tss-eq-overlay', 'tss-cf-overlay', 'tss-save-playlist-overlay',
   'tss-modal-backdrop', 'tss-inline-pip', 'tss-pip-host', 'tss-ctx',
   'tss-update-providers', 'tss-debug-overlay', 'tss-debug-help-overlay', 'tss-merge-toast',
 ]);
-const TSS_OWNED_MUTATION_SELECTOR = '#tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast';
+const TSS_OWNED_MUTATION_SELECTOR = '#tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, #tss-save-playlist-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast';
 
 function nodeInsideTrueShuffleOwnedSurface(target) {
   if (!target) return false;
