@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.2
+// @version      6.4.3
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -1983,8 +1983,8 @@ function refreshPlayBtn() {
 function updateProgressBar(timing = playbackTiming()) {
   const ratio = Math.max(0, Math.min(1, timing.duration ? timing.current / timing.duration : 0));
   const p = document.getElementById('tss-hub-prog');
-  const width = `${(ratio * 100).toFixed(1)}%`;
-  if (p && p.style.width !== width) p.style.width = width;
+  const scaleTransform = `scaleX(${(Math.round(ratio * 100) / 100).toFixed(2)})`;
+  if (p && p.style.transform !== scaleTransform) p.style.transform = scaleTransform;
   const seekbar = document.getElementById('tss-hub-seekbar');
   const percent = String(Math.round(ratio * 100));
   if (seekbar && seekbar.getAttribute('aria-valuenow') !== percent) seekbar.setAttribute('aria-valuenow', percent);
@@ -3539,12 +3539,28 @@ function mkWorker() {
   try {
     const src = `
       let t = null;
+      let ms = 50;
       self.onmessage = e => {
-        clearInterval(t);
-        t = null;
-        if (e.data === 'start') {
-          self.postMessage('ready');
-          t = setInterval(() => self.postMessage(0), 50);
+        const data = e.data;
+        if (data === 'start') {
+          clearInterval(t);
+          ms = 50;
+          self.postMessage('ready-adaptive');
+          t = setInterval(() => self.postMessage(0), ms);
+          return;
+        }
+        if (data === 'stop') {
+          clearInterval(t);
+          t = null;
+          return;
+        }
+        if (data && typeof data === 'object' && data.type === 'rate' && t !== null) {
+          const nextMs = Math.max(50, Math.min(500, Math.round(Number(data.ms) || 50)));
+          if (nextMs !== ms) {
+            clearInterval(t);
+            ms = nextMs;
+            t = setInterval(() => self.postMessage(0), ms);
+          }
         }
       };
     `;
@@ -8689,7 +8705,10 @@ function syncDjControls() {
     || (typeof document.querySelector === 'function' ? document.querySelector('.tss-deck-label') : null);
   const brandText = djOn ? 'True DJ' : 'True Shuffle';
   if (deckLabel && deckLabel.textContent !== brandText) deckLabel.textContent = brandText;
-  const restoreLabel = document.getElementById('tss-hub-restore')?.querySelector?.('.tss-deck-restore-label');
+  const restoreBtn = document.getElementById('tss-hub-restore');
+  const restoreLabel = restoreBtn && typeof restoreBtn.querySelector === 'function'
+    ? (restoreBtn._restoreLabel || (restoreBtn._restoreLabel = restoreBtn.querySelector('.tss-deck-restore-label')))
+    : null;
   if (restoreLabel && restoreLabel.textContent !== brandText) restoreLabel.textContent = brandText;
 
   const quickBtn = document.getElementById('tss-hub-dj-toggle');
@@ -8729,133 +8748,159 @@ function syncDjControls() {
   }
 
   const djBodyWrap = document.getElementById('tss-dj-body-wrap');
-  if (djBodyWrap) {
-    const offStr = String(!djOn);
-    if (djBodyWrap.dataset.djOff !== offStr) djBodyWrap.dataset.djOff = offStr;
-  }
+  const activeTalkFreq = DJ_TALK_FREQ_IDS.has(state.djTalkFrequency) ? state.djTalkFrequency : 'every';
+  const activeModelId = DJ_VOICE_MODEL_IDS.has(state.djVoiceModel) ? state.djVoiceModel : 'hq';
+  const pct = Math.max(20, Math.min(150, Math.round((Number(state.djVoiceVolume) || 1) * 100)));
+  const djPanelKey = `${djOn}|${voiceOn}|${isSpeaking}|${state._djWorkerStatus || ''}|${state._djWorkerProgress || 0}|${state._djWorkerBackend || ''}|${state._djWorkerError || ''}|${state.djVoiceId || ''}|${activeTalkFreq}|${activeModelId}|${pct}|${state.djFocus || ''}|${Boolean(state.djAutoMix)}|${Boolean(state.djBassSwap)}|${Boolean(state.djCueTrim)}|${Boolean(state.djDiscoveryEnabled)}`;
+  const skipDjSettingsPanel = Boolean(
+    hub && djBodyWrap
+    && state._lastDjControlsHub === hub
+    && state._lastDjControlsBody === djBodyWrap
+    && hub.dataset?.view !== 'settings'
+    && state._lastDjControlsKey === djPanelKey,
+  );
+  if (!skipDjSettingsPanel) {
+    if (djBodyWrap) {
+      const offStr = String(!djOn);
+      if (djBodyWrap.dataset.djOff !== offStr) djBodyWrap.dataset.djOff = offStr;
+    }
 
-  const masterToggle = document.getElementById('tss-dj-enabled');
-  if (masterToggle && masterToggle.checked !== djOn) masterToggle.checked = djOn;
+    const masterToggle = document.getElementById('tss-dj-enabled');
+    if (masterToggle && masterToggle.checked !== djOn) masterToggle.checked = djOn;
 
-  const statusEl = document.getElementById('tss-dj-status');
-  if (statusEl) {
-    let statusText = 'off';
-    let statusKind = 'off';
-    if (djOn) {
-      if (state._djSpeaking || state._djOpeningIntroActive) { statusText = 'speaking'; statusKind = 'active'; }
-      else if (!voiceOn) { statusText = 'silent'; statusKind = 'active'; }
-      else if (state._djWorkerStatus === 'ready') { statusText = 'voice ready'; statusKind = 'active'; }
-      else if (state._djWorkerStatus === 'loading') {
-        statusText = `loading ${state._djWorkerProgress || 0}%`;
-        statusKind = 'loading';
-      } else if (state._djWorkerStatus === 'fallback' || state._djWorkerStatus === 'unavailable') {
-        statusText = 'silent fallback';
-        statusKind = 'fallback';
-      } else {
-        statusText = 'armed';
-        statusKind = 'active';
+    const statusEl = document.getElementById('tss-dj-status');
+    if (statusEl) {
+      let statusText = 'off';
+      let statusKind = 'off';
+      if (djOn) {
+        if (state._djSpeaking || state._djOpeningIntroActive) { statusText = 'speaking'; statusKind = 'active'; }
+        else if (!voiceOn) { statusText = 'silent'; statusKind = 'active'; }
+        else if (state._djWorkerStatus === 'ready') { statusText = 'voice ready'; statusKind = 'active'; }
+        else if (state._djWorkerStatus === 'loading') {
+          statusText = `loading ${state._djWorkerProgress || 0}%`;
+          statusKind = 'loading';
+        } else if (state._djWorkerStatus === 'fallback' || state._djWorkerStatus === 'unavailable') {
+          statusText = 'silent fallback';
+          statusKind = 'fallback';
+        } else {
+          statusText = 'armed';
+          statusKind = 'active';
+        }
+      }
+      if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+      if (statusEl.dataset.status !== statusKind) statusEl.dataset.status = statusKind;
+    }
+
+    const commentaryBtns = djBodyWrap && typeof djBodyWrap.querySelectorAll === 'function'
+      ? (djBodyWrap._djCommentaryBtns || (djBodyWrap._djCommentaryBtns = [...djBodyWrap.querySelectorAll('.tss-dj-commentary-btn')]))
+      : document.querySelectorAll('.tss-dj-commentary-btn');
+    commentaryBtns.forEach(btn => {
+      const active = btn.dataset.djCommentary === state.djCommentaryMode;
+      const str = String(active);
+      if (btn.dataset.active !== str) btn.dataset.active = str;
+      if (btn.getAttribute('aria-pressed') !== str) btn.setAttribute('aria-pressed', str);
+    });
+
+    const voiceCard = document.getElementById('tss-dj-voice-card');
+    if (voiceCard && voiceCard.hidden !== !voiceOn) voiceCard.hidden = !voiceOn;
+
+    const voiceSelect = document.getElementById('tss-dj-voice-select');
+    if (voiceSelect && voiceSelect.value !== state.djVoiceId) voiceSelect.value = state.djVoiceId;
+
+    const talkFreqSelect = document.getElementById('tss-dj-talk-freq');
+    if (talkFreqSelect && talkFreqSelect.value !== activeTalkFreq) talkFreqSelect.value = activeTalkFreq;
+
+    const voiceModelSelect = document.getElementById('tss-dj-voice-model');
+    if (voiceModelSelect && voiceModelSelect.value !== activeModelId) voiceModelSelect.value = activeModelId;
+
+    const voiceAdvBadge = document.getElementById('tss-dj-voice-adv-badge');
+    if (voiceAdvBadge) {
+      const badgeText = state._djWorkerStatus === 'loading'
+        ? `${state._djWorkerProgress || 0}%`
+        : (activeModelId === 'hq-gpu' ? 'Studio Ultra' : (activeModelId === 'lite' ? 'Fast Lite' : 'Studio HD'));
+      if (voiceAdvBadge.textContent !== badgeText) voiceAdvBadge.textContent = badgeText;
+      const loadingStr = String(state._djWorkerStatus === 'loading');
+      if (voiceAdvBadge.dataset.loading !== loadingStr) voiceAdvBadge.dataset.loading = loadingStr;
+    }
+
+    const voiceVolSlider = document.getElementById('tss-dj-voice-volume');
+    const voiceVolValue = document.getElementById('tss-dj-voice-volume-value');
+    if (voiceVolSlider) {
+      if (voiceVolSlider.value !== String(pct)) voiceVolSlider.value = String(pct);
+      const volFill = `${((pct - 20) / 130 * 100).toFixed(1)}%`;
+      if (voiceVolSlider._tssLastVolFill !== volFill) {
+        voiceVolSlider._tssLastVolFill = volFill;
+        voiceVolSlider.style?.setProperty?.('--tss-dj-vol-fill', volFill);
       }
     }
-    if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
-    if (statusEl.dataset.status !== statusKind) statusEl.dataset.status = statusKind;
-  }
+    if (voiceVolValue && voiceVolValue.textContent !== `${pct}%`) voiceVolValue.textContent = `${pct}%`;
 
-  document.querySelectorAll('.tss-dj-commentary-btn').forEach(btn => {
-    const active = btn.dataset.djCommentary === state.djCommentaryMode;
-    const str = String(active);
-    if (btn.dataset.active !== str) btn.dataset.active = str;
-    if (btn.getAttribute('aria-pressed') !== str) btn.setAttribute('aria-pressed', str);
-  });
-
-  const voiceCard = document.getElementById('tss-dj-voice-card');
-  if (voiceCard && voiceCard.hidden !== !voiceOn) voiceCard.hidden = !voiceOn;
-
-  const voiceSelect = document.getElementById('tss-dj-voice-select');
-  if (voiceSelect && voiceSelect.value !== state.djVoiceId) voiceSelect.value = state.djVoiceId;
-
-  const talkFreqSelect = document.getElementById('tss-dj-talk-freq');
-  const activeTalkFreq = DJ_TALK_FREQ_IDS.has(state.djTalkFrequency) ? state.djTalkFrequency : 'every';
-  if (talkFreqSelect && talkFreqSelect.value !== activeTalkFreq) talkFreqSelect.value = activeTalkFreq;
-
-  const voiceModelSelect = document.getElementById('tss-dj-voice-model');
-  const activeModelId = DJ_VOICE_MODEL_IDS.has(state.djVoiceModel) ? state.djVoiceModel : 'hq';
-  if (voiceModelSelect && voiceModelSelect.value !== activeModelId) voiceModelSelect.value = activeModelId;
-
-  const voiceAdvBadge = document.getElementById('tss-dj-voice-adv-badge');
-  if (voiceAdvBadge) {
-    const badgeText = state._djWorkerStatus === 'loading'
-      ? `${state._djWorkerProgress || 0}%`
-      : (activeModelId === 'hq-gpu' ? 'Studio Ultra' : (activeModelId === 'lite' ? 'Fast Lite' : 'Studio HD'));
-    if (voiceAdvBadge.textContent !== badgeText) voiceAdvBadge.textContent = badgeText;
-    const loadingStr = String(state._djWorkerStatus === 'loading');
-    if (voiceAdvBadge.dataset.loading !== loadingStr) voiceAdvBadge.dataset.loading = loadingStr;
-  }
-
-  const voiceVolSlider = document.getElementById('tss-dj-voice-volume');
-  const voiceVolValue = document.getElementById('tss-dj-voice-volume-value');
-  const pct = Math.max(20, Math.min(150, Math.round((Number(state.djVoiceVolume) || 1) * 100)));
-  if (voiceVolSlider) {
-    if (voiceVolSlider.value !== String(pct)) voiceVolSlider.value = String(pct);
-    voiceVolSlider.style?.setProperty?.('--tss-dj-vol-fill', `${((pct - 20) / 130 * 100).toFixed(1)}%`);
-  }
-  if (voiceVolValue && voiceVolValue.textContent !== `${pct}%`) voiceVolValue.textContent = `${pct}%`;
-
-  const modelNote = document.getElementById('tss-dj-voice-model-status');
-  const modelBarWrap = document.getElementById('tss-dj-voice-progress-wrap');
-  const modelBarFill = document.getElementById('tss-dj-voice-progress-fill');
-  if (modelNote) {
-    const modelMeta = djVoiceModelMeta(activeModelId);
-    let note = modelMeta.noteIdle;
-    if (state._djWorkerStatus === 'loading') {
-      note = `Downloading & initializing ${modelMeta.shortLabel} voice… ${state._djWorkerProgress || 0}%`;
-    } else if (state._djWorkerStatus === 'ready') {
-      note = (activeModelId === 'hq-gpu' && state._djWorkerBackend === 'wasm-fallback')
-        ? 'Studio HD voice ready on CPU WASM (WebGPU unavailable in this browser · 0 cloud calls).'
-        : modelMeta.noteReady;
-    } else if (state._djWorkerStatus === 'fallback' || state._djWorkerStatus === 'unavailable') {
-      note = state._djWorkerError || 'Local voice unavailable — True DJ continues silently.';
+    const modelNote = document.getElementById('tss-dj-voice-model-status');
+    const modelBarWrap = document.getElementById('tss-dj-voice-progress-wrap');
+    const modelBarFill = document.getElementById('tss-dj-voice-progress-fill');
+    if (modelNote) {
+      const modelMeta = djVoiceModelMeta(activeModelId);
+      let note = modelMeta.noteIdle;
+      if (state._djWorkerStatus === 'loading') {
+        note = `Downloading & initializing ${modelMeta.shortLabel} voice… ${state._djWorkerProgress || 0}%`;
+      } else if (state._djWorkerStatus === 'ready') {
+        note = (activeModelId === 'hq-gpu' && state._djWorkerBackend === 'wasm-fallback')
+          ? 'Studio HD voice ready on CPU WASM (WebGPU unavailable in this browser · 0 cloud calls).'
+          : modelMeta.noteReady;
+      } else if (state._djWorkerStatus === 'fallback' || state._djWorkerStatus === 'unavailable') {
+        note = state._djWorkerError || 'Local voice unavailable — True DJ continues silently.';
+      }
+      if (modelNote.textContent !== note) modelNote.textContent = note;
     }
-    if (modelNote.textContent !== note) modelNote.textContent = note;
-  }
-  if (modelBarWrap) {
-    const showProgress = voiceOn && state._djWorkerStatus === 'loading';
-    if (modelBarWrap.hidden !== !showProgress) modelBarWrap.hidden = !showProgress;
-  }
-  if (modelBarFill) {
-    modelBarFill.style.width = `${Math.max(4, Math.min(100, Number(state._djWorkerProgress) || 0))}%`;
-  }
+    if (modelBarWrap) {
+      const showProgress = voiceOn && state._djWorkerStatus === 'loading';
+      if (modelBarWrap.hidden !== !showProgress) modelBarWrap.hidden = !showProgress;
+    }
+    if (modelBarFill) {
+      const barWidth = `${Math.max(4, Math.min(100, Number(state._djWorkerProgress) || 0))}%`;
+      if (modelBarFill.style.width !== barWidth) modelBarFill.style.width = barWidth;
+    }
 
-  document.querySelectorAll('.tss-dj-focus-pill').forEach(btn => {
-    const active = btn.dataset.djFocus === state.djFocus;
-    const str = String(active);
-    if (btn.dataset.active !== str) btn.dataset.active = str;
-    if (btn.getAttribute('aria-pressed') !== str) btn.setAttribute('aria-pressed', str);
-  });
+    const focusPills = djBodyWrap && typeof djBodyWrap.querySelectorAll === 'function'
+      ? (djBodyWrap._djFocusPills || (djBodyWrap._djFocusPills = [...djBodyWrap.querySelectorAll('.tss-dj-focus-pill')]))
+      : document.querySelectorAll('.tss-dj-focus-pill');
+    focusPills.forEach(btn => {
+      const active = btn.dataset.djFocus === state.djFocus;
+      const str = String(active);
+      if (btn.dataset.active !== str) btn.dataset.active = str;
+      if (btn.getAttribute('aria-pressed') !== str) btn.setAttribute('aria-pressed', str);
+    });
 
-  const autoMixToggle = document.getElementById('tss-dj-automix');
-  if (autoMixToggle && autoMixToggle.checked !== Boolean(state.djAutoMix)) {
-    autoMixToggle.checked = Boolean(state.djAutoMix);
-  }
-  const bassSwapToggle = document.getElementById('tss-dj-bass-swap');
-  if (bassSwapToggle && bassSwapToggle.checked !== Boolean(state.djBassSwap)) {
-    bassSwapToggle.checked = Boolean(state.djBassSwap);
-  }
-  const cueTrimToggle = document.getElementById('tss-dj-cue-trim');
-  if (cueTrimToggle && cueTrimToggle.checked !== Boolean(state.djCueTrim)) {
-    cueTrimToggle.checked = Boolean(state.djCueTrim);
-  }
-  const discToggle = document.getElementById('tss-dj-discovery');
-  if (discToggle && discToggle.checked !== Boolean(state.djDiscoveryEnabled)) {
-    discToggle.checked = Boolean(state.djDiscoveryEnabled);
-  }
-  const mixAdvBadge = document.getElementById('tss-dj-mix-adv-badge');
-  if (mixAdvBadge) {
-    const enabledCount = (state.djAutoMix ? 1 : 0)
-      + (state.djDiscoveryEnabled ? 1 : 0)
-      + (state.djBassSwap ? 1 : 0)
-      + (state.djCueTrim ? 1 : 0);
-    const mixBadgeText = enabledCount > 0 ? `${enabledCount} on` : 'all off';
-    if (mixAdvBadge.textContent !== mixBadgeText) mixAdvBadge.textContent = mixBadgeText;
+    const autoMixToggle = document.getElementById('tss-dj-automix');
+    if (autoMixToggle && autoMixToggle.checked !== Boolean(state.djAutoMix)) {
+      autoMixToggle.checked = Boolean(state.djAutoMix);
+    }
+    const bassSwapToggle = document.getElementById('tss-dj-bass-swap');
+    if (bassSwapToggle && bassSwapToggle.checked !== Boolean(state.djBassSwap)) {
+      bassSwapToggle.checked = Boolean(state.djBassSwap);
+    }
+    const cueTrimToggle = document.getElementById('tss-dj-cue-trim');
+    if (cueTrimToggle && cueTrimToggle.checked !== Boolean(state.djCueTrim)) {
+      cueTrimToggle.checked = Boolean(state.djCueTrim);
+    }
+    const discToggle = document.getElementById('tss-dj-discovery');
+    if (discToggle && discToggle.checked !== Boolean(state.djDiscoveryEnabled)) {
+      discToggle.checked = Boolean(state.djDiscoveryEnabled);
+    }
+    const mixAdvBadge = document.getElementById('tss-dj-mix-adv-badge');
+    if (mixAdvBadge) {
+      const enabledCount = (state.djAutoMix ? 1 : 0)
+        + (state.djDiscoveryEnabled ? 1 : 0)
+        + (state.djBassSwap ? 1 : 0)
+        + (state.djCueTrim ? 1 : 0);
+      const mixBadgeText = enabledCount > 0 ? `${enabledCount} on` : 'all off';
+      if (mixAdvBadge.textContent !== mixBadgeText) mixAdvBadge.textContent = mixBadgeText;
+    }
+    if (hub && djBodyWrap) {
+      state._lastDjControlsHub = hub;
+      state._lastDjControlsBody = djBodyWrap;
+      state._lastDjControlsKey = djPanelKey;
+    }
   }
 
   const pipDoc = state._ownPipWindow?.document;
@@ -12210,6 +12255,13 @@ function syncCrossfadeVolume() {
 function syncPlaybackVolumeControls() {
   const percent = Math.round(state.playbackVolume * 100);
   const slider = document.getElementById('tss-hub-volume');
+  const auto = document.getElementById('tss-auto-level');
+  const volSyncKey = `${percent}|${Boolean(state.autoLevel)}`;
+  if (state._lastVolumeControlsKey === volSyncKey
+      && state._lastVolumeControlsSlider === slider
+      && state._lastVolumeControlsAuto === auto) {
+    return;
+  }
   const readout = document.getElementById('tss-hub-volume-value');
   if (slider) {
     if (slider.value !== String(percent)) slider.value = String(percent);
@@ -12218,12 +12270,11 @@ function syncPlaybackVolumeControls() {
   }
   const text = `${percent}%`;
   if (readout && readout.textContent !== text) readout.textContent = text;
-  const auto = document.getElementById('tss-auto-level');
   if (auto) {
     const active = String(state.autoLevel);
     if (auto.dataset.active !== active) auto.dataset.active = active;
     if (auto.getAttribute('aria-pressed') !== active) auto.setAttribute('aria-pressed', active);
-    const label = auto.querySelector('.tss-auto-label');
+    const label = auto._autoLabel || (auto._autoLabel = auto.querySelector('.tss-auto-label'));
     const labelText = state.autoLevel ? 'On' : 'Off';
     if (label && label.textContent !== labelText) label.textContent = labelText;
     const title = state.autoLevel
@@ -12231,6 +12282,9 @@ function syncPlaybackVolumeControls() {
       : 'Automatically reduce louder tracks';
     if (auto.title !== title) auto.title = title;
   }
+  state._lastVolumeControlsKey = volSyncKey;
+  state._lastVolumeControlsSlider = slider;
+  state._lastVolumeControlsAuto = auto;
 }
 
 function setPlaybackVolume(value) {
@@ -12657,8 +12711,19 @@ function syncBrandmarkCrossfade(phase, { token, durationMs = 0, delayMs = 0, pro
 
 function syncCrossfadeControls() {
   const seconds = Math.max(0, Math.min(12, Math.round(state.crossfadeSeconds)));
-  const valueText = seconds > 0 ? `${seconds} sec` : 'off';
   const card = document.getElementById('tss-crossfade-card');
+  const inlinePipMenu = document.getElementById('tss-pip-sound-menu');
+  const winPipMenu = state._ownPipWindow?.document?.getElementById?.('tss-pip-sound-menu') || null;
+  const cfOverlayOpen = Boolean(document.getElementById('tss-cf-overlay'));
+  const cfSyncKey = `${seconds}|${state.crossfadeCurve || ''}|${state.crossfadePreset || 'S-Curve'}|${Boolean(state.crossfadeManual)}|${Boolean(inlinePipMenu)}|${Boolean(winPipMenu)}|${cfOverlayOpen}`;
+  if (!cfOverlayOpen
+      && state._lastCrossfadeControlsKey === cfSyncKey
+      && state._lastCrossfadeControlsCard === card
+      && state._lastCrossfadeControlsPip === winPipMenu
+      && state._lastCrossfadeControlsInlinePip === inlinePipMenu) {
+    return;
+  }
+  const valueText = seconds > 0 ? `${seconds} sec` : 'off';
   const enabled = seconds > 0 ? 'true' : 'false';
   if (card && card.dataset.enabled !== enabled) card.dataset.enabled = enabled;
 
@@ -12707,7 +12772,10 @@ function syncCrossfadeControls() {
     });
   }
   if (typeof updateCrossfadeCurvePopup === 'function') updateCrossfadeCurvePopup();
-
+  state._lastCrossfadeControlsKey = cfSyncKey;
+  state._lastCrossfadeControlsCard = card;
+  state._lastCrossfadeControlsPip = winPipMenu;
+  state._lastCrossfadeControlsInlinePip = inlinePipMenu;
 }
 
 function syncFeedLimitControls() {
@@ -13966,6 +14034,10 @@ function deckIsPreviewLimited(meta, audio) {
 function stopCrossfadeDecks() {
   state._crossfadeToken++;
   state._crossfadePrefetchToken++;
+  if (state._deferredPrefetchTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(state._deferredPrefetchTimer);
+    state._deferredPrefetchTimer = null;
+  }
   state._deckPrepareTokens = state._deckPrepareTokens.map(token => token + 1);
   state._deckPrepareAborts?.forEach(controller => controller?.abort());
   state._crossfading = false;
@@ -14301,6 +14373,10 @@ async function runCrossfadeDeckPreparation(index, ti, options = {}) {
 function cancelCrossfadeForRecovery(activeIndex) {
   state._crossfadeToken++;
   state._crossfadePrefetchToken++;
+  if (state._deferredPrefetchTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(state._deferredPrefetchTimer);
+    state._deferredPrefetchTimer = null;
+  }
   state._crossfadeSchedule?.resolve?.(false);
   state._crossfadeSchedule = null;
   state._crossfading = false;
@@ -15908,6 +15984,10 @@ function refreshUpcomingCrossfadePreparation(options = {}) {
   if (!forceStandbyReset && crossfadePreparationMatches(preparation, standby, nextTi)
       && (preparation.pending || upcomingCrossfadeDeckReady())) return;
 
+  if (state._deferredPrefetchTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(state._deferredPrefetchTimer);
+    state._deferredPrefetchTimer = null;
+  }
   state._crossfadePrefetchToken++;
   state._deckPrepareTokens[standby] = (state._deckPrepareTokens[standby] || 0) + 1;
   state._deckPrepareAborts?.[standby]?.abort();
@@ -16052,6 +16132,10 @@ async function playWithCrossfadeDeck(ti, countPlay, requestedFade, diagnosticTra
   const isCurrent = () => state.active && epoch === state._playbackEpoch
     && state._playbackRequest === request && state.meta[ti] === meta && !signal?.aborted;
   if (!isCurrent()) return null;
+  if (state._deferredPrefetchTimer) {
+    clearTimeout(state._deferredPrefetchTimer);
+    state._deferredPrefetchTimer = null;
+  }
   if (state._transitionDiagnostics) {
     const observedOutgoing = state._decks[state._deckIndex];
     recordTransitionDiagnostic('transition-requested', {
@@ -16477,8 +16561,30 @@ async function playWithCrossfadeDeck(ti, countPlay, requestedFade, diagnosticTra
     diagnosticTrace.reason = 'started';
   }
   if (isCurrent()) {
-    void prefetchUpcomingCrossfadeTrack().catch(error =>
-      recordPlaybackDiagnostic('prefetch-failed', { errorName: playbackErrorName(error) }));
+    const incomingRemainingSec = Number.isFinite(incomingDurSec) && incomingDurSec > 0
+      ? Math.max(0, incomingDurSec - (Number(incoming.currentTime) || 0))
+      : 0;
+    const deferStandbyPrefetch = Boolean(
+      canMix && incomingRemainingSec >= 45 && !state._crossfadeStreamWarmup?.preflight,
+    );
+    if (deferStandbyPrefetch) {
+      if (state._deferredPrefetchTimer) {
+        clearTimeout(state._deferredPrefetchTimer);
+        state._deferredPrefetchTimer = null;
+      }
+      state._deferredPrefetchTimer = setTimeout(() => {
+        state._deferredPrefetchTimer = null;
+        if (!state.active || signal?.aborted || epoch !== state._playbackEpoch
+            || state._crossfading || state.busy || state._deckTrack !== ti
+            || state._deckIndex !== incomingIndex || state._decks?.[incomingIndex] !== incoming
+            || state.meta?.[ti] !== meta) return;
+        void prefetchUpcomingCrossfadeTrack().catch(error =>
+          recordPlaybackDiagnostic('prefetch-failed', { errorName: playbackErrorName(error) }));
+      }, 2500);
+    } else {
+      void prefetchUpcomingCrossfadeTrack().catch(error =>
+        recordPlaybackDiagnostic('prefetch-failed', { errorName: playbackErrorName(error) }));
+    }
   }
   setTimeout(() => {
     if (isCurrent()) { refreshPlayBtn(); updateProgressBar(); updateHub(); }
@@ -18423,7 +18529,10 @@ async function syncLiveQueue(options) {
   const now = Date.now();
   const pipOpen = typeof ownPipIsOpen === 'function' && ownPipIsOpen();
   const idleStreak = Number(state._liveSyncIdleStreak) || 0;
-  const effectiveInterval = LIVE_SYNC_INTERVAL_MS * (idleStreak >= 6 ? (pipOpen ? 3 : 12) : 1);
+  const effectiveInterval = LIVE_SYNC_INTERVAL_MS * (
+    idleStreak >= 12 && !pipOpen ? 30
+      : (idleStreak >= 6 ? (pipOpen ? 3 : 12) : 1)
+  );
   const deferred = state._liveSyncDeferredResults;
   const hasValidDeferred = Boolean(
     deferred && deferred.sources === sources && deferred.epoch === epoch
@@ -19366,8 +19475,10 @@ async function start() {
 }
 
 function stop() {
+  if (typeof tickPlayTime === 'function') tickPlayTime();
   invalidatePlaybackSession();
   state.active = false;
+  state._playTimeWasAudible = false;
   state.busy = false;
   state.loading = false;
   state._userPaused = true;
@@ -19378,6 +19489,10 @@ function stop() {
   state.sleepTimer = null;
   clearTimeout(state._customPlaybackRetryTimer);
   state._customPlaybackRetryTimer = null;
+  if (state._deferredPrefetchTimer) {
+    clearTimeout(state._deferredPrefetchTimer);
+    state._deferredPrefetchTimer = null;
+  }
   const safely = operation => {
     try { operation(); } catch (error) {
       recordPlaybackDiagnostic('stop-cleanup-failed', { errorName: playbackErrorName(error) });
@@ -19438,9 +19553,24 @@ function startWatcher() {
     && state._watcherToken === watcherToken;
 
   state.lastTitle = playerTitle();
+  const watcherMonoNow = () => typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now() : Date.now();
   let nearEnd    = false;
   let endpointTicks = 0;
-  let uiTicks = 0;
+  let lastUiSyncAt = watcherMonoNow();
+  let lastPlayTimeTickAt = watcherMonoNow();
+  let lastPipBridgeCheckAt = -Infinity;
+  let worker = null;
+  let closed = false;
+  let workerSupportsAdaptiveRate = false;
+  let currentWorkerRate = 50;
+  const syncWorkerRate = targetMs => {
+    if (!worker || closed || !workerSupportsAdaptiveRate) return;
+    const nextMs = targetMs >= 250 ? 250 : 50;
+    if (nextMs === currentWorkerRate) return;
+    currentWorkerRate = nextMs;
+    try { worker.postMessage({ type: 'rate', ms: nextMs }); } catch (_) {}
+  };
   let lastDiagnosticTick = state._transitionDiagnostics ? performance.now() : 0;
   let lastDiagnosticDelay = -Infinity;
   let fadeWindowTrack = null, fadeWindowToken = null;
@@ -19472,8 +19602,6 @@ function startWatcher() {
   };
 
 
-  const watcherMonoNow = () => typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now() : Date.now();
   const noteOutgoingEndedGap = () => {
     if (!state.active || state._userPaused || state.suspended || state.manualAction) return;
     if (state.stopAfterRound && state.pos >= state.queue.length - 1 && !state.playNext?.length) return;
@@ -19687,7 +19815,7 @@ function startWatcher() {
       const now = performance.now();
       const delayMs = now - lastDiagnosticTick;
       lastDiagnosticTick = now;
-      if (delayMs > 250 && now - lastDiagnosticDelay >= 1000) {
+      if (delayMs > Math.max(250, currentWorkerRate + 200) && now - lastDiagnosticDelay >= 1000) {
         lastDiagnosticDelay = now;
         recordTransitionDiagnostic('watcher-delay', {
           delayMs, trackIndex: state._deckTrack, deckIndex: state._deckIndex,
@@ -19700,17 +19828,29 @@ function startWatcher() {
       }
     }
     if (checkSleepTimerDeadline()) return;
-    if (!state.busy && Number.isFinite(state._liveSyncLastCheck)
-        && Date.now() - state._liveSyncLastCheck
-          >= LIVE_SYNC_INTERVAL_MS * ((Number(state._liveSyncIdleStreak) || 0) >= 6
-            ? (typeof ownPipIsOpen === 'function' && ownPipIsOpen() ? 3 : 12)
-            : 1)) {
-      void syncLiveQueue();
+    if (!state.busy && Number.isFinite(state._liveSyncLastCheck)) {
+      const liveSyncIdle = Number(state._liveSyncIdleStreak) || 0;
+      const liveSyncPip = typeof ownPipIsOpen === 'function' && ownPipIsOpen();
+      const liveSyncInterval = LIVE_SYNC_INTERVAL_MS * (
+        liveSyncIdle >= 12 && !liveSyncPip ? 30
+          : (liveSyncIdle >= 6 ? (liveSyncPip ? 3 : 12) : 1)
+      );
+      if (Date.now() - state._liveSyncLastCheck >= liveSyncInterval) {
+        void syncLiveQueue();
+      }
     }
 
     // Better SoundCloud Feed discovers scPlayer asynchronously and may replace
     // the object after True Shuffle started, so re-check the cheap bridge guard.
-    installBetterFeedPipBridge();
+    const tickNow = watcherMonoNow();
+    if (tickNow - lastPlayTimeTickAt >= 1000) {
+      lastPlayTimeTickAt = tickNow;
+      if (typeof tickPlayTime === 'function') tickPlayTime();
+    }
+    if (tickNow - lastPipBridgeCheckAt >= 1000) {
+      lastPipBridgeCheckAt = tickNow;
+      installBetterFeedPipBridge();
+    }
 
     // Worker ticks continue in background tabs and release next() as soon as
     // Web Audio's independent clock reaches the end of the scheduled fade.
@@ -19722,8 +19862,14 @@ function startWatcher() {
       state.manualAction = false;
     }
 
-    if (++uiTicks >= 6) {
-      uiTicks = 0;
+    const hubCadenceEl = typeof document !== 'undefined' ? document.getElementById?.('tss-hub') : null;
+    const uiCadenceMs = (
+      state.reduceVisualEffects
+      || (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      || hubCadenceEl?.dataset?.collapsed === 'true'
+    ) ? 1000 : 300;
+    if (tickNow - lastUiSyncAt >= uiCadenceMs) {
+      lastUiSyncAt = tickNow;
       updateHub();
       syncOwnPipWindow();
       syncBetterFeedPipWindow();
@@ -19738,6 +19884,7 @@ function startWatcher() {
     }
 
     if (state.busy) {
+      syncWorkerRate(50);
       if (!state._crossfading && state._brandmarkPrefading && typeof syncBrandmarkCrossfade === 'function') {
         syncBrandmarkCrossfade('cancel-prefade');
       }
@@ -19749,6 +19896,7 @@ function startWatcher() {
     const p      = timing.duration ? timing.current / timing.duration : 0;
 
     if (timing.ended) {
+      syncWorkerRate(50);
       noteOutgoingEndedGap();
       await advanceAtNaturalEnd();
       return;
@@ -19953,6 +20101,7 @@ function startWatcher() {
     const shouldCrossfade = automaticFadeEligible && standbyReady
       && cueRemainingSeconds <= effectiveFadeSeconds;
     if (shouldCrossfade) {
+      syncWorkerRate(50);
       nearEnd = true;
       state._crossfadePending = remainingSeconds;
       try {
@@ -19978,7 +20127,10 @@ function startWatcher() {
       resetDeckStall(deck, timing.current, stallNow);
     }
     deckStall.observedAt = stallNow;
-    if (deckStall.recovering) return;
+    if (deckStall.recovering) {
+      syncWorkerRate(50);
+      return;
+    }
     const progressed = timing.current > deckStall.current + 0.05
       || (!deckStall.retryPending && Math.abs(timing.current - deckStall.current) >= 0.05);
     if (progressed) resetDeckStall(deck, timing.current, stallNow);
@@ -20041,6 +20193,7 @@ function startWatcher() {
           if (recovered === true) owner.position = owner.current;
         };
         void recovery.then(finishRecovery, () => finishRecovery(false));
+        syncWorkerRate(50);
         return;
       }
     }
@@ -20052,6 +20205,7 @@ function startWatcher() {
       && timing.current >= timing.duration - 0.05
       && paused();
     if (parkedAtEnd) {
+      syncWorkerRate(50);
       if (++endpointTicks >= 2) await advanceAtNaturalEnd();
       return;
     }
@@ -20064,21 +20218,39 @@ function startWatcher() {
     }
     if (state.lastProgress > 0.5 && p < 0.1) nearEnd = false;
     state.lastProgress = p;
+    const autoLevelSettling = Boolean(
+      state.autoLevel
+      && state._deckAudioGraphs?.some((g, i) => g?.source && !g.settled && state._decks?.[i] && !state._decks[i].paused),
+    );
+    const nearTransitionWindow = Boolean(
+      (Number.isFinite(cueRemainingSeconds) && cueRemainingSeconds <= Math.max(20, configuredFadeSeconds + 15))
+      || (timing.duration > 0 && timing.duration <= 30),
+    );
+    const needsFastWatcher = Boolean(
+      state._crossfading || state._crossfadeSchedule || state._crossfadePending
+      || state._handoffAudioMonitor || state._endedGapMonitor || state.busy
+      || nearEnd || endpointTicks > 0 || autoLevelSettling || nearTransitionWindow
+      || (state.djMode && (state._djSpeaking || state._djOpeningIntroActive)),
+    );
+    syncWorkerRate(needsFastWatcher ? 50 : 250);
   };
   state._watcherTick = tick;
 
   const onMediaSeek = event => {
-    if (event.target?.tagName === 'AUDIO' && event.target === currentDeckAudio()) void tick();
+    if (event.target?.tagName === 'AUDIO' && event.target === currentDeckAudio()) {
+      syncWorkerRate(50);
+      void tick();
+    }
   };
   const seekEvents = ['seeking', 'seeked', 'canplay', 'playing'];
   for (const type of seekEvents) document.addEventListener(type, onMediaSeek, true);
 
-  let worker = null;
+  worker = null;
   let fallbackInterval = null;
   let heartbeatTimer = null;
   let lastHeartbeat = Date.now();
   let lastSupervisorAt = lastHeartbeat;
-  let closed = false;
+  closed = false;
   const cleanup = () => {
     if (closed) return;
     closed = true;
@@ -20130,6 +20302,10 @@ function startWatcher() {
     worker.onmessage = event => {
       if (closed || !watcherIsCurrent() || state.worker !== worker) return;
       lastHeartbeat = Date.now();
+      if (event?.data === 'ready-adaptive') {
+        workerSupportsAdaptiveRate = true;
+        return;
+      }
       if (event?.data !== 'ready') return tick();
     };
     worker.onerror = worker.onmessageerror = event => {
@@ -20145,6 +20321,7 @@ function startWatcher() {
   } else {
     startFallback();
   }
+  if (typeof tickPlayTime === 'function') tickPlayTime();
 }
 
 
@@ -20236,7 +20413,6 @@ function checkSleepTimerDeadline(now = Date.now()) {
   renderList();
   return true;
 }
-setInterval(tickPlayTime, 1000);
 
 function fmtTime(sec) {
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
@@ -20246,6 +20422,7 @@ function fmtTime(sec) {
 function renderStats() {
   const overlay = document.getElementById('tss-stats-overlay');
   if (!overlay) return;
+  if (typeof tickPlayTime === 'function') tickPlayTime();
 
   const tp = overlay.querySelector('#tss-stats-played');
   const tt = overlay.querySelector('#tss-stats-time');
@@ -22266,6 +22443,7 @@ function setHubCollapsed(collapsed, focus = true, event = null) {
   }
   if (hub.dataset) hub.dataset.collapsed = String(nextCollapsed);
   if (typeof safeStorage !== 'undefined') safeStorage?.setItem?.('tss_hub_collapsed', String(nextCollapsed));
+  if (!nextCollapsed && prevCollapsed && typeof updateHub === 'function') updateHub();
   if (hideBtn) {
     hideBtn.setAttribute('aria-expanded', String(!nextCollapsed));
     hideBtn.setAttribute('aria-label', 'Hide player');
@@ -22442,6 +22620,16 @@ function mkHub() {
   state._waveformBarsRoot = null;
   state._lastWaveformPlayed = 0;
   state._lastSidebarLayoutKey = '';
+  state._lastDjControlsKey = '';
+  state._lastDjControlsHub = null;
+  state._lastDjControlsBody = null;
+  state._lastVolumeControlsKey = '';
+  state._lastVolumeControlsSlider = null;
+  state._lastVolumeControlsAuto = null;
+  state._lastCrossfadeControlsKey = '';
+  state._lastCrossfadeControlsCard = null;
+  state._lastCrossfadeControlsPip = null;
+  state._lastCrossfadeControlsInlinePip = null;
 
   if (!document.getElementById('tss-hub-style')) {
     const s = document.createElement('style');
@@ -22748,7 +22936,7 @@ function mkHub() {
         background:transparent;overflow:hidden;transform:none;contain:layout paint style;
       }
       #tss-hub-seekbar:hover { transform:none !important; }
-      #tss-hub-prog { position:absolute;left:0;bottom:0;height:1px;background:transparent !important;opacity:0;pointer-events:none; }
+      #tss-hub-prog { position:absolute;left:0;bottom:0;width:100%;height:1px;background:transparent !important;opacity:0;pointer-events:none;transform-origin:left center;transform:scaleX(0); }
       .tss-wave-bars { position:absolute;inset:0;display:flex;align-items:center;gap:3px; }
       .tss-wave-bars i { display:block;flex:1;min-width:1px;height:var(--h);border-radius:2px;background:rgba(255,255,255,.2);transition:background .12s ease,filter .12s ease; }
       .tss-wave-bars i[data-played="true"] { background:var(--tss-a,#aebaf3); }
@@ -23220,7 +23408,7 @@ function mkHub() {
             <div class="tss-deck-timeline">
               <div id="tss-hub-seekbar" role="slider" tabindex="0" aria-label="Seek track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Seek track">
                 <div id="tss-wave-bars" class="tss-wave-bars" aria-hidden="true">${waveform}</div>
-                <div id="tss-hub-prog" style="width:0%;"></div>
+                <div id="tss-hub-prog"></div>
               </div>
               <div class="tss-deck-times"><span id="tss-hub-time-current">0:00</span><span id="tss-hub-time-remaining">-0:00</span></div>
             </div>
@@ -23821,13 +24009,50 @@ function updateHub() {
   if (typeof syncOwnPipWindow === 'function' && typeof ownPipIsOpen === 'function' && ownPipIsOpen()) {
     syncOwnPipWindow();
   }
-  if (!document.getElementById('tss-hub')) return;
+  const hubStateEl = document.getElementById('tss-hub');
+  if (!hubStateEl) return;
   setOwnPipButtonState();
 
   const active  = state.active;
   const loading = state.loading;
-  const hubStateEl = document.getElementById('tss-hub');
-  if (hubStateEl) hubStateEl.dataset.idle = String(!active);
+  const idleStr = String(!active);
+  if (hubStateEl.dataset && hubStateEl.dataset.idle !== idleStr) hubStateEl.dataset.idle = idleStr;
+
+  const hubCollapsed = hubStateEl.dataset?.collapsed === 'true';
+  const tabHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  if (hubCollapsed || tabHidden) {
+    if (hubCollapsed) {
+      const restoreBtn = document.getElementById('tss-hub-restore');
+      const restoreBrandLabel = restoreBtn && typeof restoreBtn.querySelector === 'function'
+        ? (restoreBtn._restoreLabel || (restoreBtn._restoreLabel = restoreBtn.querySelector('.tss-deck-restore-label')))
+        : null;
+      if (restoreBrandLabel) {
+        const brandText = state.djMode ? 'True DJ' : 'True Shuffle';
+        if (restoreBrandLabel.textContent !== brandText) restoreBrandLabel.textContent = brandText;
+      }
+      const sidebarLayoutEl = document.getElementById('tss-sidebar');
+      const sidebarLayoutKey = `${active}|${Boolean(state.sidebarOpen)}|${hubStateEl.dataset?.view || ''}|${hubStateEl.dataset?.mini || ''}|${hubStateEl.dataset?.collapsed || ''}|${hubStateEl.dataset?.queueView || ''}|${sidebarLayoutEl?.dataset.motion || ''}|${sidebarLayoutEl?.dataset.layout || ''}|${hubStateEl.style?.left || ''}|${hubStateEl.style?.top || ''}|${state.sidebarWidth || 0}x${state.sidebarHeight || 0}|${window.innerWidth}x${window.innerHeight}`;
+      if (state._lastSidebarLayoutKey !== sidebarLayoutKey || sidebarLayoutEl?.dataset.motion === 'exiting') {
+        state._lastSidebarLayoutKey = sidebarLayoutKey;
+        syncSidebarToHub();
+      }
+    }
+    if (!active) {
+      if (state._lastWaveformKey) {
+        state._lastWaveformKey = '';
+        if (typeof waveformRequest !== 'undefined') waveformRequest++;
+      }
+    } else if (state.djMode && typeof waveformTrackKey === 'function' && typeof loadTrackWaveform === 'function') {
+      const currentTi = Number.isInteger(state._deckTrack) ? state._deckTrack : state.queue?.[state.pos];
+      const m = state.meta[currentTi];
+      const waveformKey = waveformTrackKey(m);
+      if (waveformKey && state._lastWaveformKey !== waveformKey) {
+        state._lastWaveformKey = waveformKey;
+        loadTrackWaveform(m);
+      }
+    }
+    return;
+  }
 
   const onDifferentPlaylist = active && isCollectionPage(location.href)
     && playlistBase(location.href) !== playlistBase(state.playlistUrl);
@@ -23870,12 +24095,17 @@ function updateHub() {
   syncCrossfadeControls();
   syncPlaybackVolumeControls();
   if (typeof syncDjControls === 'function') syncDjControls();
-  const hubBrandLabel = document.getElementById('tss-hub')?.querySelector?.('.tss-deck-label');
+  const hubBrandLabel = typeof hubStateEl.querySelector === 'function'
+    ? (hubStateEl._deckLabel || (hubStateEl._deckLabel = hubStateEl.querySelector('.tss-deck-label')))
+    : null;
   if (hubBrandLabel) {
     const brandText = state.djMode ? 'True DJ' : 'True Shuffle';
     if (hubBrandLabel.textContent !== brandText) hubBrandLabel.textContent = brandText;
   }
-  const restoreBrandLabel = document.getElementById('tss-hub-restore')?.querySelector?.('.tss-deck-restore-label');
+  const restoreBtnEl = document.getElementById('tss-hub-restore');
+  const restoreBrandLabel = restoreBtnEl && typeof restoreBtnEl.querySelector === 'function'
+    ? (restoreBtnEl._restoreLabel || (restoreBtnEl._restoreLabel = restoreBtnEl.querySelector('.tss-deck-restore-label')))
+    : null;
   if (restoreBrandLabel) {
     const brandText = state.djMode ? 'True DJ' : 'True Shuffle';
     if (restoreBrandLabel.textContent !== brandText) restoreBrandLabel.textContent = brandText;
@@ -23905,17 +24135,16 @@ function updateHub() {
     const text = active ? `${inRound} / ${total}` : '0 / 0';
     if (qpos.textContent !== text) qpos.textContent = text;
   }
-  const hubLayoutEl = document.getElementById('tss-hub');
   const sidebarLayoutEl = document.getElementById('tss-sidebar');
-  const sidebarLayoutKey = `${active}|${Boolean(state.sidebarOpen)}|${hubLayoutEl?.dataset.view || ''}|${hubLayoutEl?.dataset.mini || ''}|${hubLayoutEl?.dataset.collapsed || ''}|${hubLayoutEl?.dataset.queueView || ''}|${sidebarLayoutEl?.dataset.motion || ''}|${sidebarLayoutEl?.dataset.layout || ''}|${window.innerWidth}x${window.innerHeight}`;
-  if (state._lastSidebarLayoutKey !== sidebarLayoutKey || state.sidebarOpen || sidebarLayoutEl?.dataset.motion === 'exiting') {
+  const sidebarLayoutKey = `${active}|${Boolean(state.sidebarOpen)}|${hubStateEl.dataset?.view || ''}|${hubStateEl.dataset?.mini || ''}|${hubStateEl.dataset?.collapsed || ''}|${hubStateEl.dataset?.queueView || ''}|${sidebarLayoutEl?.dataset.motion || ''}|${sidebarLayoutEl?.dataset.layout || ''}|${hubStateEl.style?.left || ''}|${hubStateEl.style?.top || ''}|${state.sidebarWidth || 0}x${state.sidebarHeight || 0}|${window.innerWidth}x${window.innerHeight}`;
+  if (state._lastSidebarLayoutKey !== sidebarLayoutKey || sidebarLayoutEl?.dataset.motion === 'exiting') {
     state._lastSidebarLayoutKey = sidebarLayoutKey;
     syncSidebarToHub();
   }
 
   if (!active) {
     const prog  = document.getElementById('tss-hub-prog');
-    if (prog && prog.style.width !== '0%') prog.style.width = '0%';
+    if (prog && prog.style.transform !== 'scaleX(0)') prog.style.transform = 'scaleX(0)';
     const seekbar = document.getElementById('tss-hub-seekbar');
     if (seekbar && seekbar.getAttribute('aria-valuenow') !== '0') seekbar.setAttribute('aria-valuenow', '0');
     const sleepDisplay = document.getElementById('tss-hub-sleep-display');
@@ -23965,7 +24194,8 @@ function updateHub() {
 
   const art = document.getElementById('tss-hub-art');
   if (art) {
-    art.dataset.djSpeaking = String(Boolean(state.djMode && (state._djSpeaking || state._djOpeningIntroActive)));
+    const artDjSpeaking = String(Boolean(state.djMode && (state._djSpeaking || state._djOpeningIntroActive)));
+    if (art.dataset.djSpeaking !== artDjSpeaking) art.dataset.djSpeaking = artDjSpeaking;
     const trackLayer = document.getElementById('tss-hub-art-track') || art;
     if (m?.artwork && art.dataset.src !== m.artwork) {
       art.dataset.src = m.artwork;
@@ -25267,7 +25497,7 @@ function nodeInsideTrueShuffleOwnedSurface(target) {
       return true;
     }
   }
-  return Boolean(startNode.nodeType === 1 && startNode.closest?.(TSS_OWNED_MUTATION_SELECTOR));
+  return false;
 }
 
 function mutationsAreTrueShuffleOnly(records) {
@@ -25275,7 +25505,8 @@ function mutationsAreTrueShuffleOnly(records) {
 }
 
 function scheduleLiveQueueSyncFromMutation(records) {
-  if (!state._liveSyncSources.has(playlistBase(location.href))
+  if (state._liveSyncTimer || state._liveSyncInFlight
+      || !state._liveSyncSources.has(playlistBase(location.href))
       || !mutationChangesPlaylistTracks(records)) return false;
   scheduleLiveQueueSync();
   return true;
@@ -25288,20 +25519,27 @@ function initializePage() {
   document.documentElement.style.setProperty('--tss-ab', '243');
 
   new MutationObserver(records => {
-    if (mutationsAreTrueShuffleOnly(records)) return;
     if (checkForNavigation()) return;
-    if (!navLock && validPage() && !document.getElementById('tss-hub') && !injectRetryTimer) {
+    const needsInject = !navLock && !document.getElementById('tss-hub') && !injectRetryTimer && validPage();
+    const needsLiveSync = Boolean(
+      state.active && !state.suspended
+      && !state._liveSyncTimer && !state._liveSyncInFlight
+      && state._liveSyncSources.has(playlistBase(location.href)),
+    );
+    if (!needsInject && !needsLiveSync) return;
+    if (mutationsAreTrueShuffleOnly(records)) return;
+    if (needsInject) {
       injectRetryTimer = setTimeout(() => {
         injectRetryTimer = null;
         inject();
       }, 250);
     }
-    scheduleLiveQueueSyncFromMutation(records);
+    if (needsLiveSync) scheduleLiveQueueSyncFromMutation(records);
   }).observe(document, { subtree: true, childList: true, characterData: true });
 
   // SoundCloud can change routes without a DOM mutation.
   installNavigationTracking();
-  setInterval(checkForNavigation, 250);
+  setInterval(checkForNavigation, 1000);
   window.addEventListener('popstate', checkForNavigation);
   onNav();
 }
@@ -25326,7 +25564,10 @@ document.addEventListener('visibilitychange', () => {
     if (typeof stopCrossfadePreview === 'function') stopCrossfadePreview();
     if (typeof settleClosingModals === 'function') settleClosingModals();
   }
-  if (document.visibilityState === 'visible') scheduleLiveQueueSync(250);
+  if (document.visibilityState === 'visible') {
+    updateHub();
+    scheduleLiveQueueSync(250);
+  }
   const deck = currentDeckAudio();
   if (document.visibilityState === 'visible' && state.active && deck && !deck.paused
       && state._audioContext && state._audioContext.state !== 'running') {
