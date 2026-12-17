@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.4-beta.2
+// @version      6.4.4-beta.3
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -865,7 +865,9 @@ const state = {
   pipArtworkMode: ['compact', 'full', 'focus'].includes(safeStorage.getItem('tss_pip_artwork_mode'))
     ? safeStorage.getItem('tss_pip_artwork_mode')
     : 'compact',
+  pipWindowMode: safeStorage.getItem('tss_pip_window_mode') === 'inline' ? 'inline' : 'auto',
   _ownPipHost: null,
+  _ownPipFlushLayout: null,
   _videoPip: null,
   _pipOpenTransaction: null,
   _ownPipCleanup: null,
@@ -10192,6 +10194,10 @@ function ownPipArtworkSource(url, mode = state.pipArtworkMode) {
 }
 
 const OWN_PIP_LAYOUT_KEY = 'tss_pip_layout_v1';
+const OWN_PIP_DOC_MIN_WIDTH = 180;
+const OWN_PIP_DOC_MAX_WIDTH = 1600;
+const OWN_PIP_DOC_MIN_HEIGHT = 140;
+const OWN_PIP_DOC_MAX_HEIGHT = 1200;
 const OWN_PIP_MIN_WIDTH = 330;
 const OWN_PIP_MAX_WIDTH = 760;
 const OWN_PIP_MIN_HEIGHT = 280;
@@ -10227,8 +10233,8 @@ function readOwnPipLayout() {
         if (typeof entry?.width === 'number' && Number.isFinite(entry.width)
             && typeof entry?.height === 'number' && Number.isFinite(entry.height)) {
           sizes[mode] = {
-            width: Math.max(OWN_PIP_MIN_WIDTH, Math.min(OWN_PIP_MAX_WIDTH, Math.round(entry.width))),
-            height: Math.max(OWN_PIP_MIN_HEIGHT, Math.min(OWN_PIP_MAX_HEIGHT, Math.round(entry.height))),
+            width: Math.max(OWN_PIP_DOC_MIN_WIDTH, Math.min(OWN_PIP_DOC_MAX_WIDTH, Math.round(entry.width))),
+            height: Math.max(OWN_PIP_DOC_MIN_HEIGHT, Math.min(OWN_PIP_DOC_MAX_HEIGHT, Math.round(entry.height))),
           };
         }
       }
@@ -10256,8 +10262,8 @@ function writeOwnPipLayout(patch) {
   if (mode && typeof patch.width === 'number' && Number.isFinite(patch.width)
       && typeof patch.height === 'number' && Number.isFinite(patch.height)) {
     next.sizes[mode] = {
-      width: Math.max(OWN_PIP_MIN_WIDTH, Math.min(OWN_PIP_MAX_WIDTH, Math.round(patch.width))),
-      height: Math.max(OWN_PIP_MIN_HEIGHT, Math.min(OWN_PIP_MAX_HEIGHT, Math.round(patch.height))),
+      width: Math.max(OWN_PIP_DOC_MIN_WIDTH, Math.min(OWN_PIP_DOC_MAX_WIDTH, Math.round(patch.width))),
+      height: Math.max(OWN_PIP_DOC_MIN_HEIGHT, Math.min(OWN_PIP_DOC_MAX_HEIGHT, Math.round(patch.height))),
     };
   }
   try {
@@ -10344,8 +10350,13 @@ function setOwnPipArtworkMode(mode, pipDocument = state._ownPipWindow?.document,
     state._ownPipSuppressSizeSaveUntil = Date.now() + 250;
     const dimensions = ownPipDimensions(nextMode);
     if (state._ownPipMode === 'document') {
+      const pipWin = state._ownPipWindow;
+      const rawChromeW = (Number(pipWin?.outerWidth) || 0) - (Number(pipWin?.innerWidth) || 0);
+      const rawChromeH = (Number(pipWin?.outerHeight) || 0) - (Number(pipWin?.innerHeight) || 0);
+      const chromeW = rawChromeW > 0 && rawChromeW <= 80 ? Math.round(rawChromeW) : 0;
+      const chromeH = rawChromeH > 0 && rawChromeH <= 120 ? Math.round(rawChromeH) : 0;
       state._ownPipAppliedSize = { width: dimensions.width, height: dimensions.height };
-      try { state._ownPipWindow?.resizeTo?.(dimensions.width, dimensions.height); } catch (_) {}
+      try { pipWin?.resizeTo?.(dimensions.width + chromeW, dimensions.height + chromeH); } catch (_) {}
     } else if (state._ownPipMode === 'inline' && state._ownPipHost) {
       const applied = typeof clampOwnPipSizeToViewport === 'function'
         ? clampOwnPipSizeToViewport(dimensions.width, dimensions.height)
@@ -10852,6 +10863,7 @@ function openInPagePipFallback() {
   }
 
   let finishDrag = null;
+  let finishResize = null;
   let sizeSaveTimer = null;
   let pendingSizePatch = null;
   let resizeObserver = null;
@@ -10866,7 +10878,7 @@ function openInPagePipFallback() {
       pendingSizePatch = null;
     }
   };
-  const persistCurrentSize = () => {
+  const persistCurrentSize = (immediate = false) => {
     if (Date.now() < (state._ownPipSuppressSizeSaveUntil || 0)) return;
     if (typeof writeOwnPipLayout !== 'function') return;
     const rawW = Number(host.offsetWidth) || parseFloat(host.style.width) || 0;
@@ -10877,8 +10889,16 @@ function openInPagePipFallback() {
     if (w === state._ownPipAppliedSize?.width && h === state._ownPipAppliedSize?.height) return;
     state._ownPipAppliedSize = { width: w, height: h };
     pendingSizePatch = { mode: state.pipArtworkMode, width: w, height: h };
+    if (immediate) {
+      flushPendingSizeSave();
+      return;
+    }
     if (sizeSaveTimer !== null) clearTimeout(sizeSaveTimer);
     sizeSaveTimer = setTimeout(flushPendingSizeSave, 120);
+  };
+  state._ownPipFlushLayout = () => {
+    persistCurrentSize(true);
+    flushPendingSizeSave();
   };
   const onHostPointerUp = () => { persistCurrentSize(); };
   const onHostWindowResize = () => {
@@ -10897,13 +10917,81 @@ function openInPagePipFallback() {
   }
   state._ownPipCleanup = () => {
     finishDrag?.();
+    finishResize?.();
+    persistCurrentSize(true);
     flushPendingSizeSave();
+    if (state._ownPipHost === host) state._ownPipFlushLayout = null;
     try { resizeObserver?.disconnect?.(); } catch (_) {}
     resizeObserver = null;
     host.removeEventListener?.('pointerup', onHostPointerUp);
     window.removeEventListener?.('resize', onHostWindowResize);
     disposeMount?.();
   };
+
+  const resizeHandle = document.createElement('div');
+  resizeHandle.id = 'tss-inline-pip-resize';
+  resizeHandle.setAttribute('aria-hidden', 'true');
+  resizeHandle.title = 'Drag to resize PiP';
+  resizeHandle.style.cssText = 'position:absolute;right:0;bottom:0;width:18px;height:18px;cursor:nwse-resize;z-index:10;background:linear-gradient(135deg,transparent 55%,rgba(255,255,255,.28) 55%,rgba(255,255,255,.28) 65%,transparent 65%,transparent 75%,rgba(255,255,255,.28) 75%,rgba(255,255,255,.28) 85%,transparent 85%);border-bottom-right-radius:14px;touch-action:none;';
+  host.appendChild(resizeHandle);
+  resizeHandle.addEventListener('pointerdown', event => {
+    if (event.button != null && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const pointerId = event.pointerId;
+    try { if (pointerId != null) resizeHandle.setPointerCapture?.(pointerId); } catch (_) {}
+    const startX = typeof event.clientX === 'number' && Number.isFinite(event.clientX) ? event.clientX : 0;
+    const startY = typeof event.clientY === 'number' && Number.isFinite(event.clientY) ? event.clientY : 0;
+    const startW = Number(host.offsetWidth) || parseFloat(host.style.width) || applied.width;
+    const startH = Number(host.offsetHeight) || parseFloat(host.style.height) || applied.height;
+    const prevPointerEvents = iframe.style.pointerEvents || '';
+    iframe.style.pointerEvents = 'none';
+    let didResize = false;
+    let lastDims = null;
+    const onResizeMove = moveEvent => {
+      const curX = typeof moveEvent.clientX === 'number' && Number.isFinite(moveEvent.clientX) ? moveEvent.clientX : startX;
+      const curY = typeof moveEvent.clientY === 'number' && Number.isFinite(moveEvent.clientY) ? moveEvent.clientY : startY;
+      const nextRawW = startW + (curX - startX);
+      const nextRawH = startH + (curY - startY);
+      const clamped = typeof clampOwnPipSizeToViewport === 'function'
+        ? clampOwnPipSizeToViewport(nextRawW, nextRawH)
+        : {
+          width: Math.max(330, Math.min(760, Math.round(nextRawW))),
+          height: Math.max(280, Math.min(820, Math.round(nextRawH))),
+        };
+      if (clamped.width !== startW || clamped.height !== startH || didResize) {
+        didResize = true;
+        lastDims = clamped;
+        state._ownPipSuppressSizeSaveUntil = Date.now() + 180;
+        host.style.width = `${clamped.width}px`;
+        host.style.height = `${clamped.height}px`;
+        if (typeof clampOwnPipHostToViewport === 'function') clampOwnPipHostToViewport(host);
+      }
+    };
+    finishResize?.();
+    const onResizeUp = () => {
+      finishResize = null;
+      iframe.style.pointerEvents = prevPointerEvents;
+      try { if (pointerId != null) resizeHandle.releasePointerCapture?.(pointerId); } catch (_) {}
+      window.removeEventListener?.('pointermove', onResizeMove);
+      window.removeEventListener?.('pointerup', onResizeUp);
+      window.removeEventListener?.('pointercancel', onResizeUp);
+      if (didResize && lastDims && typeof writeOwnPipLayout === 'function') {
+        state._ownPipSuppressSizeSaveUntil = 0;
+        if (sizeSaveTimer !== null) {
+          clearTimeout(sizeSaveTimer);
+          sizeSaveTimer = null;
+        }
+        pendingSizePatch = null;
+        state._ownPipAppliedSize = { width: lastDims.width, height: lastDims.height };
+        writeOwnPipLayout({ mode: state.pipArtworkMode, width: lastDims.width, height: lastDims.height });
+      }
+    };
+    finishResize = onResizeUp;
+    window.addEventListener?.('pointermove', onResizeMove);
+    window.addEventListener?.('pointerup', onResizeUp);
+    window.addEventListener?.('pointercancel', onResizeUp);
+  });
 
   const header = iframe.contentDocument?.querySelector('.tss-pip-header');
   const player = iframe.contentDocument?.getElementById?.('tss-pip-player');
@@ -10934,6 +11022,8 @@ function openInPagePipFallback() {
       const startY = event.screenY;
       const startLeft = rect.left;
       const startTop = rect.top;
+      const prevPointerEvents = iframe.style.pointerEvents || '';
+      iframe.style.pointerEvents = 'none';
       let didMove = false;
       if (!focusOnly) handle.style.cursor = 'grabbing';
       const move = moveEvent => {
@@ -10951,6 +11041,7 @@ function openInPagePipFallback() {
       finishDrag?.();
       const up = () => {
         finishDrag = null;
+        iframe.style.pointerEvents = prevPointerEvents;
         if (!focusOnly) handle.style.cursor = 'grab';
         try { if (pointerId != null) handle.releasePointerCapture?.(pointerId); } catch (_) {}
         iframe.contentDocument.removeEventListener('pointermove', move);
@@ -10978,7 +11069,7 @@ function openInPagePipFallback() {
   };
   bindDragHandle(header, false);
   if (player && player !== header) bindDragHandle(player, true);
-  showMergeToast('using floating player fallback');
+  if (state.pipWindowMode !== 'inline') showMergeToast('using floating player fallback');
   return true;
 }
 
@@ -10995,6 +11086,10 @@ async function openOwnPip() {
   const transaction = { epoch: state._playbackEpoch, controller: new AbortController(), dispose: null, promise: null };
   state._pipOpenTransaction = transaction;
   transaction.promise = (async () => {
+    if (state.pipWindowMode === 'inline') {
+      if (!pipTransactionIsCurrent(transaction)) return false;
+      return openInPagePipFallback();
+    }
     const documentPip = documentPipApi();
     if (documentPip) {
       let pipWindow = null;
@@ -11076,6 +11171,30 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
       pendingDocSizePatch = null;
     }
   };
+  const captureDocSize = (immediate = false) => {
+    if (mode !== 'document' || Date.now() < (state._ownPipSuppressSizeSaveUntil || 0)) return;
+    if (typeof writeOwnPipLayout !== 'function') return;
+    const w = Math.round(Number(pipWindow.innerWidth) || 0);
+    const h = Math.round(Number(pipWindow.innerHeight) || 0);
+    if (w < 180 || h < 140) return;
+    if (w === state._ownPipAppliedSize?.width && h === state._ownPipAppliedSize?.height) return;
+    state._ownPipAppliedSize = { width: w, height: h };
+    pendingDocSizePatch = { mode: state.pipArtworkMode, width: w, height: h };
+    if (immediate) {
+      flushDocSizeSave();
+      return;
+    }
+    if (pipSizeSaveTimer !== null) {
+      try { clearTimeout(pipSizeSaveTimer); } catch (_) {}
+    }
+    pipSizeSaveTimer = setTimeout(flushDocSizeSave, 120);
+  };
+  if (mode === 'document') {
+    state._ownPipFlushLayout = () => {
+      captureDocSize(true);
+      flushDocSizeSave();
+    };
+  }
   const schedulePipInterval = typeof pipWindow.setInterval === 'function'
     ? pipWindow.setInterval.bind(pipWindow)
     : (typeof setInterval === 'function' ? setInterval : null);
@@ -11089,32 +11208,26 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
       try { state._pipUiCache?.delete?.(titleEl); } catch (_) {}
       try { delete titleEl._tssMarqueeSyncKey; } catch (_) {}
     }
-    if (mode === 'document' && Date.now() >= (state._ownPipSuppressSizeSaveUntil || 0)
-        && typeof writeOwnPipLayout === 'function') {
-      const w = Math.round(Number(pipWindow.innerWidth) || 0);
-      const h = Math.round(Number(pipWindow.innerHeight) || 0);
-      if (w >= 330 && h >= 280
-          && (w !== state._ownPipAppliedSize?.width || h !== state._ownPipAppliedSize?.height)) {
-        state._ownPipAppliedSize = { width: w, height: h };
-        pendingDocSizePatch = { mode: state.pipArtworkMode, width: w, height: h };
-        if (pipSizeSaveTimer !== null) {
-          try { clearTimeout(pipSizeSaveTimer); } catch (_) {}
-        }
-        pipSizeSaveTimer = setTimeout(flushDocSizeSave, 150);
-      }
-    }
+    captureDocSize(false);
     syncOwnPipWindow();
   };
   const onPipResize = () => {
+    captureDocSize(false);
     const raf = typeof pipWindow.requestAnimationFrame === 'function'
       ? pipWindow.requestAnimationFrame.bind(pipWindow)
       : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
     if (!raf) { runPipResize(); return; }
     if (resizeRaf) return;
-    resizeRaf = raf(runPipResize);
+    try {
+      resizeRaf = raf(runPipResize);
+    } catch (_) {
+      resizeRaf = 0;
+      runPipResize();
+    }
   };
   const runPipHeartbeat = () => {
     if (!state.active || state._ownPipWindow !== pipWindow) return;
+    captureDocSize(false);
     syncOwnPipWindow();
     if (!state.busy && state._liveSyncSources?.size && typeof syncLiveQueue === 'function'
         && Number.isFinite(state._liveSyncLastCheck)) {
@@ -11152,6 +11265,7 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
       state._ownPipWindow = null;
       state._ownPipMode = null;
       state._ownPipCleanup = null;
+      state._ownPipFlushLayout = null;
     }
   };
   const onPageHide = () => {
@@ -24054,6 +24168,17 @@ function setScrollLongTitles(enabled) {
   return next;
 }
 
+function setOwnPipWindowMode(mode) {
+  const next = mode === 'inline' ? 'inline' : 'auto';
+  if (state.pipWindowMode !== next) {
+    state.pipWindowMode = next;
+    try { safeStorage.setItem('tss_pip_window_mode', next); } catch (_) {}
+  }
+  const select = typeof document !== 'undefined' ? document.getElementById('tss-pip-mode') : null;
+  if (select && select.value !== next) select.value = next;
+  return next;
+}
+
 function motionIsInstant(event) {
   // A zero-detail click can also come from pointer delivery or script. Only an
   // observed keyboard activation makes that click instant.
@@ -24713,15 +24838,15 @@ function mkHub() {
       .tss-ctx-disabled { color:#8d949e !important; cursor:not-allowed; }
       .tss-ctx-disabled:hover { background:transparent !important; }
 
-      #tss-hub-sleep {
+      #tss-hub-sleep,#tss-pip-mode {
         background:var(--tss-glass-inset); border:1px solid rgba(204,218,255,.10);box-shadow:inset 0 1px 0 rgba(213,225,250,.025);
         color:rgba(255,255,255,0.72); font-size:10px; border-radius:7px;
         padding:4px 6px; cursor:pointer;
         font-family:-apple-system,'Segoe UI',system-ui,sans-serif;
         transition:border-color 0.15s;
       }
-      #tss-hub-sleep:hover { border-color:rgba(255,255,255,0.18); }
-      #tss-hub-sleep option { background:#101113; }
+      #tss-hub-sleep:hover,#tss-pip-mode:hover { border-color:rgba(255,255,255,0.18); }
+      #tss-hub-sleep option,#tss-pip-mode option { background:#101113; }
 
       .tss-crossfade-card { padding:0 0 8px;border-bottom:1px solid rgba(255,255,255,.07); }
       .tss-crossfade-heading { display:flex;align-items:center;justify-content:space-between;color:rgba(255,255,255,.88);font-size:12px;font-weight:600; }
@@ -24930,7 +25055,7 @@ function mkHub() {
       }
       #tss-auto-level[data-active="true"] .tss-auto-label::after { transform:translateX(13px);background:#fff; }
       #tss-auto-level:focus-visible { outline:2px solid var(--tss-a,#aebaf3);outline-offset:2px;border-radius:6px; }
-      .tss-hub-btn:focus-visible,#tss-hub-start:focus-visible,#tss-hub-sleep:focus-visible {
+      .tss-hub-btn:focus-visible,#tss-hub-start:focus-visible,#tss-hub-sleep:focus-visible,#tss-pip-mode:focus-visible {
         outline:2px solid var(--tss-a,#aebaf3);outline-offset:2px;
       }
       #tss-hub-stop-after,#tss-crossfade-manual,#tss-reduce-visual-effects,#tss-scroll-long-titles,#tss-cf-split,#tss-dj-enabled,#tss-dj-automix,#tss-dj-bass-swap,#tss-dj-cue-trim,#tss-dj-discovery {
@@ -25029,8 +25154,9 @@ function mkHub() {
       .tss-settings-action svg { width:16px;height:16px;flex-shrink:0; }
       .tss-settings-action:focus-visible,.tss-settings-row input:focus-visible { outline:2px solid var(--tss-a,#aebaf3);outline-offset:2px; }
       .tss-settings-row { display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;color:rgba(255,255,255,.8);font-size:11px;cursor:pointer; }
-      #tss-visual-effects-help,#tss-scroll-long-titles-help { margin:0 0 10px;color:rgba(255,255,255,.7);font-size:10px;line-height:1.5; }
-      #tss-hub-sleep { font-size:11px;padding:6px 8px;max-width:120px; }
+      #tss-visual-effects-help,#tss-scroll-long-titles-help,#tss-pip-mode-help { margin:0 0 10px;color:rgba(255,255,255,.7);font-size:10px;line-height:1.5; }
+      #tss-hub-sleep,#tss-pip-mode { font-size:11px;padding:6px 8px;max-width:120px; }
+      #tss-pip-mode { max-width:144px; }
       #tss-hub-sleep-display { display:block;color:var(--tss-a,#aebaf3);font-size:10px;text-align:right;font-variant-numeric:tabular-nums; }
       #tss-hub-sleep-display:empty { display:none; }
       #tss-settings-session-action { margin-top:18px;padding-top:16px;border-top:1px solid rgba(255,255,255,.09); }
@@ -25525,6 +25651,8 @@ function mkHub() {
             <p id="tss-visual-effects-help">Less blur and motion. Audio is unchanged.</p>
             <label class="tss-settings-row" for="tss-scroll-long-titles"><span>Scroll long titles</span><input id="tss-scroll-long-titles" type="checkbox" aria-describedby="tss-scroll-long-titles-help"></label>
             <p id="tss-scroll-long-titles-help">Scroll overflowing PiP titles independently of reduced visual effects. Respects your system’s reduced-motion preference.</p>
+            <label class="tss-settings-row" for="tss-pip-mode"><span>PiP mode</span><select id="tss-pip-mode" aria-describedby="tss-pip-mode-help"><option value="auto">Browser window</option><option value="inline">Floating on page</option></select></label>
+            <p id="tss-pip-mode-help">Floating on page remembers exact position and size across refreshes. Browser window stays above other apps.</p>
             <button id="tss-hub-stats" class="tss-hub-btn tss-settings-action" type="button" aria-label="Listening stats">${SVG.chart}<span>Listening stats</span></button>
           </section>
           </div>
@@ -25539,6 +25667,20 @@ function mkHub() {
   mountUpdateNotice(hub);
   document.getElementById('tss-reduce-visual-effects').onchange = event => setReducedVisualEffects(event.currentTarget.checked);
   document.getElementById('tss-scroll-long-titles').onchange = event => setScrollLongTitles(event.currentTarget.checked);
+  const pipModeSelect = document.getElementById('tss-pip-mode');
+  if (pipModeSelect) {
+    pipModeSelect.value = state.pipWindowMode === 'inline' ? 'inline' : 'auto';
+    pipModeSelect.onchange = event => {
+      const prev = state.pipWindowMode;
+      const next = typeof setOwnPipWindowMode === 'function'
+        ? setOwnPipWindowMode(event.currentTarget.value)
+        : (event.currentTarget.value === 'inline' ? 'inline' : 'auto');
+      if (prev !== next && state.active && typeof ownPipIsOpen === 'function' && ownPipIsOpen()) {
+        closeOwnPip();
+        void openOwnPip();
+      }
+    };
+  }
 
   document.getElementById('tss-hub-play').onclick  = toggle;
   document.getElementById('tss-hub-prev').onclick  = () => prevTrack();
@@ -27542,6 +27684,7 @@ window.addEventListener('pagehide', () => {
     flushCrossfadePersistence();
   }
   if (state._djTelemetryDirty && typeof flushDjTelemetry === 'function') flushDjTelemetry();
+  if (typeof state._ownPipFlushLayout === 'function') state._ownPipFlushLayout();
   if (state._djWorker && typeof terminateDjVoiceWorker === 'function') {
     terminateDjVoiceWorker();
   }
