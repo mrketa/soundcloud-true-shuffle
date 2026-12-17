@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SoundCloud True Shuffle
 // @namespace    https://greasyfork.org/scripts/soundcloud-true-shuffle
-// @version      6.4.4-beta.1
+// @version      6.4.4-beta.2
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js
 // @description  True full-playlist shuffle with a two-deck player, DJ crossfade, equalizer, Auto Level, queue and background playback.
 // @author       keta
@@ -1211,7 +1211,8 @@ function paused() {
 }
 
 function soundCloudPaused() {
-  const btn = document.querySelector('.playControls__play');
+  const btn = document.querySelector('.playControls__play')
+    || document.querySelector('.playControls button[aria-label*="Play" i], .playControls button[aria-label*="Pause" i]');
   if (!btn) return null;
   if (btn.classList?.contains?.('playing') || btn.classList?.contains?.('sc-button-pause')) return false;
   const labels = [btn.getAttribute('aria-label') || '', btn.title || ''].map(value => value.trim().toLowerCase());
@@ -1256,7 +1257,8 @@ function pauseSoundCloud() {
 }
 
 function pauseSoundCloudTransport() {
-  const button = document.querySelector('.playControls__play');
+  const button = document.querySelector('.playControls__play')
+    || document.querySelector('.playControls button[aria-label*="Play" i], .playControls button[aria-label*="Pause" i]');
   if (!button || soundCloudPaused() !== false) return false;
   state._nativeGuardButtonAction = true;
   try {
@@ -1278,6 +1280,9 @@ function installNativePlaybackGuard() {
   );
   const pauseForNativeHandoff = () => {
     state._lastNativePlayIntentAt = Date.now();
+    state._lastNativePlayIntentUrl = typeof location !== 'undefined'
+      ? String(location?.href || '').split(/[?#]/)[0]
+      : '';
     state._nativePlayUnlocked = true;
     state._nativeHandoffActive = true;
     state._nativeHandoffRestoreVolume = true;
@@ -1383,12 +1388,27 @@ function installNativePlaybackGuard() {
 
   document.addEventListener('click', event => {
     const target = typeof event.target?.closest === 'function' ? event.target : event.target?.parentElement;
+    const primaryPlainClick = (event.button == null || event.button === 0)
+      && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
     const button = target?.closest?.('.playControls__play')
       || (target?.closest?.('.playControls')
         ? target?.closest?.('button[aria-label*="Play" i], button[aria-label*="Pause" i]')
         : null);
+    const bottomSkipButton = !button && target?.closest?.('.playControls')
+      ? target?.closest?.('.playControls__prev, .playControls__next, .skipControl__previous, .skipControl__next')
+      : null;
     if (button) {
       if (state._nativeGuardButtonAction) return;
+      if (event.isTrusted === true && primaryPlainClick && !state.loading) {
+        if (typeof soundCloudPaused !== 'function' || soundCloudPaused() !== false) {
+          pauseForNativeHandoff();
+          return;
+        }
+        if (!state.active || (state._userPaused && !state._pendingPlaybackResume)) {
+          state._nativePlayUnlocked = true;
+        }
+        return;
+      }
       if (!state.loading && (!state.active || (state._userPaused && !state._pendingPlaybackResume))) {
         state._nativePlayUnlocked = true;
         return;
@@ -1403,13 +1423,23 @@ function installNativePlaybackGuard() {
       });
       return;
     }
+    if (bottomSkipButton) {
+      if (state._nativeGuardButtonAction) return;
+      if (event.isTrusted === true && primaryPlainClick && !state.loading) {
+        pauseForNativeHandoff();
+        return;
+      }
+      if (nativeBlocked()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
     if (target?.closest?.('#tss-hub, #tss-sidebar, #tss-stats-overlay, .tss-stats-surface, #tss-eq-overlay, #tss-cf-overlay, #tss-save-playlist-overlay, .tss-modal-surface, #tss-modal-backdrop, .tss-modal-backdrop, #tss-inline-pip, #tss-pip-host, #tss-ctx, #tss-update-providers, #tss-debug-overlay, #tss-debug-help-overlay, #tss-merge-toast')) {
       state._lastNativePlayIntentAt = 0;
       state._lastNativePlayIntentUrl = '';
       return;
     }
-    const primaryPlainClick = (event.button == null || event.button === 0)
-      && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
     if (!primaryPlainClick) {
       state._lastNativePlayIntentAt = 0;
       state._lastNativePlayIntentUrl = '';
@@ -10161,16 +10191,127 @@ function ownPipArtworkSource(url, mode = state.pipArtworkMode) {
   return String(url).replace(/-t\d+x\d+(?=\.(?:jpe?g|png|webp)(?:$|\?))/i, '-t500x500');
 }
 
+const OWN_PIP_LAYOUT_KEY = 'tss_pip_layout_v1';
+const OWN_PIP_MIN_WIDTH = 330;
+const OWN_PIP_MAX_WIDTH = 760;
+const OWN_PIP_MIN_HEIGHT = 280;
+const OWN_PIP_MAX_HEIGHT = 820;
+
+function ownPipViewportSize() {
+  const width = Number((typeof window !== 'undefined' && window?.innerWidth)
+    ?? (typeof innerWidth !== 'undefined' ? innerWidth : 0)) || 1280;
+  const height = Number((typeof window !== 'undefined' && window?.innerHeight)
+    ?? (typeof innerHeight !== 'undefined' ? innerHeight : 0)) || 720;
+  return { width, height };
+}
+
+function readOwnPipLayout() {
+  const empty = { left: null, top: null, sizes: {} };
+  try {
+    const raw = typeof safeStorage !== 'undefined' && typeof safeStorage?.getItem === 'function'
+      ? safeStorage.getItem(OWN_PIP_LAYOUT_KEY)
+      : null;
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return empty;
+    const left = typeof parsed.left === 'number' && Number.isFinite(parsed.left)
+      ? Math.max(0, Math.round(parsed.left))
+      : null;
+    const top = typeof parsed.top === 'number' && Number.isFinite(parsed.top)
+      ? Math.max(0, Math.round(parsed.top))
+      : null;
+    const sizes = {};
+    if (parsed.sizes && typeof parsed.sizes === 'object') {
+      for (const mode of ['compact', 'full', 'focus']) {
+        const entry = parsed.sizes[mode];
+        if (typeof entry?.width === 'number' && Number.isFinite(entry.width)
+            && typeof entry?.height === 'number' && Number.isFinite(entry.height)) {
+          sizes[mode] = {
+            width: Math.max(OWN_PIP_MIN_WIDTH, Math.min(OWN_PIP_MAX_WIDTH, Math.round(entry.width))),
+            height: Math.max(OWN_PIP_MIN_HEIGHT, Math.min(OWN_PIP_MAX_HEIGHT, Math.round(entry.height))),
+          };
+        }
+      }
+    }
+    return { left, top, sizes };
+  } catch (_) {
+    return empty;
+  }
+}
+
+function writeOwnPipLayout(patch) {
+  if (!patch || typeof patch !== 'object') return false;
+  const current = readOwnPipLayout();
+  const next = {
+    left: current.left,
+    top: current.top,
+    sizes: { ...current.sizes },
+  };
+  if (typeof patch.left === 'number' && Number.isFinite(patch.left)
+      && typeof patch.top === 'number' && Number.isFinite(patch.top)) {
+    next.left = Math.max(0, Math.round(patch.left));
+    next.top = Math.max(0, Math.round(patch.top));
+  }
+  const mode = ['compact', 'full', 'focus'].includes(patch.mode) ? patch.mode : null;
+  if (mode && typeof patch.width === 'number' && Number.isFinite(patch.width)
+      && typeof patch.height === 'number' && Number.isFinite(patch.height)) {
+    next.sizes[mode] = {
+      width: Math.max(OWN_PIP_MIN_WIDTH, Math.min(OWN_PIP_MAX_WIDTH, Math.round(patch.width))),
+      height: Math.max(OWN_PIP_MIN_HEIGHT, Math.min(OWN_PIP_MAX_HEIGHT, Math.round(patch.height))),
+    };
+  }
+  try {
+    return Boolean(typeof safeStorage !== 'undefined' && typeof safeStorage?.setItem === 'function'
+      && safeStorage.setItem(OWN_PIP_LAYOUT_KEY, JSON.stringify(next)) !== false);
+  } catch (_) {
+    return false;
+  }
+}
+
+function clampOwnPipSizeToViewport(width, height) {
+  const vp = ownPipViewportSize();
+  const maxW = Math.max(OWN_PIP_MIN_WIDTH, Math.min(OWN_PIP_MAX_WIDTH, Math.floor(vp.width * 0.92)));
+  const maxH = Math.max(OWN_PIP_MIN_HEIGHT, Math.min(OWN_PIP_MAX_HEIGHT, Math.floor(vp.height * 0.86)));
+  return {
+    width: Math.max(OWN_PIP_MIN_WIDTH, Math.min(maxW, Math.round(width))),
+    height: Math.max(OWN_PIP_MIN_HEIGHT, Math.min(maxH, Math.round(height))),
+  };
+}
+
+function clampOwnPipHostToViewport(host, desiredLeft = null, desiredTop = null) {
+  if (!host?.style) return;
+  if (desiredLeft === null && desiredTop === null && host.style.right !== 'auto') return;
+  const vp = ownPipViewportSize();
+  const w = Number(host.offsetWidth) || parseFloat(host.style.width) || OWN_PIP_MIN_WIDTH;
+  const h = Number(host.offsetHeight) || parseFloat(host.style.height) || OWN_PIP_MIN_HEIGHT;
+  const rawLeft = desiredLeft !== null ? desiredLeft : parseFloat(host.style.left);
+  const rawTop = desiredTop !== null ? desiredTop : parseFloat(host.style.top);
+  if (!Number.isFinite(rawLeft) || !Number.isFinite(rawTop)) return;
+  const left = Math.max(0, Math.min(Math.max(0, vp.width - w), Math.round(rawLeft)));
+  const top = Math.max(0, Math.min(Math.max(0, vp.height - h), Math.round(rawTop)));
+  host.style.left = `${left}px`;
+  host.style.top = `${top}px`;
+  host.style.right = 'auto';
+  host.style.bottom = 'auto';
+}
+
 function ownPipDimensions(mode = state.pipArtworkMode) {
-  if (mode === 'focus') return { width: 380, height: 460 };
-  return mode === 'full' ? { width: 420, height: 660 } : { width: 440, height: 360 };
+  const normalized = ['compact', 'full', 'focus'].includes(mode) ? mode : 'compact';
+  if (typeof readOwnPipLayout === 'function') {
+    const saved = readOwnPipLayout().sizes?.[normalized];
+    if (saved && Number.isFinite(saved.width) && Number.isFinite(saved.height)) {
+      return { width: saved.width, height: saved.height };
+    }
+  }
+  if (normalized === 'focus') return { width: 380, height: 460 };
+  return normalized === 'full' ? { width: 420, height: 660 } : { width: 440, height: 360 };
 }
 
 function nextOwnPipArtworkMode(mode = state.pipArtworkMode) {
   return mode === 'compact' ? 'full' : mode === 'full' ? 'focus' : 'compact';
 }
 
-function setOwnPipArtworkMode(mode, pipDocument = state._ownPipWindow?.document) {
+function setOwnPipArtworkMode(mode, pipDocument = state._ownPipWindow?.document, options = null) {
   const nextMode = ['compact', 'full', 'focus'].includes(mode) ? mode : 'compact';
   state.pipArtworkMode = nextMode;
   try { safeStorage.setItem('tss_pip_artwork_mode', nextMode); } catch (_) {}
@@ -10199,12 +10340,23 @@ function setOwnPipArtworkMode(mode, pipDocument = state._ownPipWindow?.document)
     }
   }
 
-  const dimensions = ownPipDimensions(nextMode);
-  if (state._ownPipMode === 'document') {
-    try { state._ownPipWindow?.resizeTo?.(dimensions.width, dimensions.height); } catch (_) {}
-  } else if (state._ownPipMode === 'inline' && state._ownPipHost) {
-    state._ownPipHost.style.width = `${dimensions.width}px`;
-    state._ownPipHost.style.height = `${dimensions.height}px`;
+  if (options?.applyResize !== false) {
+    state._ownPipSuppressSizeSaveUntil = Date.now() + 250;
+    const dimensions = ownPipDimensions(nextMode);
+    if (state._ownPipMode === 'document') {
+      state._ownPipAppliedSize = { width: dimensions.width, height: dimensions.height };
+      try { state._ownPipWindow?.resizeTo?.(dimensions.width, dimensions.height); } catch (_) {}
+    } else if (state._ownPipMode === 'inline' && state._ownPipHost) {
+      const applied = typeof clampOwnPipSizeToViewport === 'function'
+        ? clampOwnPipSizeToViewport(dimensions.width, dimensions.height)
+        : dimensions;
+      state._ownPipAppliedSize = { width: applied.width, height: applied.height };
+      state._ownPipHost.style.width = `${applied.width}px`;
+      state._ownPipHost.style.height = `${applied.height}px`;
+      if (typeof clampOwnPipHostToViewport === 'function') {
+        clampOwnPipHostToViewport(state._ownPipHost);
+      }
+    }
   }
   const toggle = pipDocument?.getElementById('tss-pip-artwork-toggle');
   if (toggle) {
@@ -10664,7 +10816,21 @@ function openInPagePipFallback() {
   host.setAttribute('role', 'dialog');
   host.setAttribute('aria-label', 'True Shuffle floating player');
   const dimensions = ownPipDimensions();
-  host.style.cssText = `position:fixed;right:20px;bottom:90px;width:${dimensions.width}px;height:${dimensions.height}px;min-width:330px;min-height:280px;max-width:min(92vw,760px);max-height:min(86vh,820px);z-index:999999;resize:both;overflow:hidden;border-radius:14px;--tss-glass-base:#090a0c;--tss-glass-filter:none;box-shadow:var(--tss-glass-shadow);background:var(--tss-glass-surface,#090a0c);-webkit-backdrop-filter:var(--tss-glass-filter,none);backdrop-filter:var(--tss-glass-filter,none)`;
+  const applied = typeof clampOwnPipSizeToViewport === 'function'
+    ? clampOwnPipSizeToViewport(dimensions.width, dimensions.height)
+    : dimensions;
+  const vp = typeof ownPipViewportSize === 'function'
+    ? ownPipViewportSize()
+    : {
+      width: Number((typeof window !== 'undefined' && window?.innerWidth) ?? (typeof innerWidth !== 'undefined' ? innerWidth : 0)) || 1280,
+      height: Number((typeof window !== 'undefined' && window?.innerHeight) ?? (typeof innerHeight !== 'undefined' ? innerHeight : 0)) || 720,
+    };
+  const savedLayout = typeof readOwnPipLayout === 'function' ? readOwnPipLayout() : null;
+  const hasSavedPos = savedLayout && Number.isFinite(savedLayout.left) && Number.isFinite(savedLayout.top);
+  const posCss = hasSavedPos
+    ? `left:${Math.max(0, Math.min(Math.max(0, vp.width - applied.width), Math.round(savedLayout.left)))}px;top:${Math.max(0, Math.min(Math.max(0, vp.height - applied.height), Math.round(savedLayout.top)))}px;right:auto;bottom:auto;`
+    : 'right:20px;bottom:90px;';
+  host.style.cssText = `position:fixed;${posCss}width:${applied.width}px;height:${applied.height}px;min-width:330px;min-height:280px;max-width:min(92vw,760px);max-height:min(86vh,820px);z-index:999999;resize:both;overflow:hidden;border-radius:14px;--tss-glass-base:#090a0c;--tss-glass-filter:none;box-shadow:var(--tss-glass-shadow);background:var(--tss-glass-surface,#090a0c);-webkit-backdrop-filter:var(--tss-glass-filter,none);backdrop-filter:var(--tss-glass-filter,none)`;
   const iframe = document.createElement('iframe');
   iframe.title = 'True Shuffle floating player';
   iframe.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
@@ -10672,6 +10838,8 @@ function openInPagePipFallback() {
   document.body.appendChild(host);
   state._ownPipHost = host;
   state._ownPipMode = 'inline';
+  state._ownPipAppliedSize = { width: applied.width, height: applied.height };
+  state._ownPipSuppressSizeSaveUntil = 0;
   try {
     mountOwnPipWindow(iframe.contentWindow, 'inline');
   } catch (error) {
@@ -10683,29 +10851,98 @@ function openInPagePipFallback() {
     throw error;
   }
 
+  let finishDrag = null;
+  let sizeSaveTimer = null;
+  let pendingSizePatch = null;
+  let resizeObserver = null;
+  const disposeMount = state._ownPipCleanup;
+  const flushPendingSizeSave = () => {
+    if (sizeSaveTimer !== null) {
+      clearTimeout(sizeSaveTimer);
+      sizeSaveTimer = null;
+    }
+    if (pendingSizePatch && typeof writeOwnPipLayout === 'function') {
+      writeOwnPipLayout(pendingSizePatch);
+      pendingSizePatch = null;
+    }
+  };
+  const persistCurrentSize = () => {
+    if (Date.now() < (state._ownPipSuppressSizeSaveUntil || 0)) return;
+    if (typeof writeOwnPipLayout !== 'function') return;
+    const rawW = Number(host.offsetWidth) || parseFloat(host.style.width) || 0;
+    const rawH = Number(host.offsetHeight) || parseFloat(host.style.height) || 0;
+    const w = Math.round(rawW);
+    const h = Math.round(rawH);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 330 || h < 280) return;
+    if (w === state._ownPipAppliedSize?.width && h === state._ownPipAppliedSize?.height) return;
+    state._ownPipAppliedSize = { width: w, height: h };
+    pendingSizePatch = { mode: state.pipArtworkMode, width: w, height: h };
+    if (sizeSaveTimer !== null) clearTimeout(sizeSaveTimer);
+    sizeSaveTimer = setTimeout(flushPendingSizeSave, 120);
+  };
+  const onHostPointerUp = () => { persistCurrentSize(); };
+  const onHostWindowResize = () => {
+    state._ownPipSuppressSizeSaveUntil = Date.now() + 200;
+    if (typeof clampOwnPipHostToViewport === 'function') clampOwnPipHostToViewport(host);
+  };
+  host.addEventListener?.('pointerup', onHostPointerUp);
+  window.addEventListener?.('resize', onHostWindowResize);
+  if (typeof ResizeObserver === 'function') {
+    try {
+      resizeObserver = new ResizeObserver(() => { persistCurrentSize(); });
+      resizeObserver.observe(host);
+    } catch (_) {
+      resizeObserver = null;
+    }
+  }
+  state._ownPipCleanup = () => {
+    finishDrag?.();
+    flushPendingSizeSave();
+    try { resizeObserver?.disconnect?.(); } catch (_) {}
+    resizeObserver = null;
+    host.removeEventListener?.('pointerup', onHostPointerUp);
+    window.removeEventListener?.('resize', onHostWindowResize);
+    disposeMount?.();
+  };
+
   const header = iframe.contentDocument?.querySelector('.tss-pip-header');
-  if (header) {
-    let finishDrag = null;
-    const disposeMount = state._ownPipCleanup;
-    state._ownPipCleanup = () => {
-      finishDrag?.();
-      disposeMount?.();
-    };
-    header.style.cursor = 'grab';
-    header.addEventListener('pointerdown', event => {
-      if (event.target.closest('button')) return;
+  const player = iframe.contentDocument?.getElementById?.('tss-pip-player');
+  const bindDragHandle = (handle, focusOnly = false) => {
+    if (!handle) return;
+    if (!focusOnly) handle.style.cursor = 'grab';
+    handle.addEventListener('pointerdown', event => {
+      if (focusOnly) {
+        if (player?.dataset?.artworkMode !== 'focus') return;
+        if (event.target.closest('button, input, a, select, canvas, [role="button"]')) return;
+      } else {
+        if (event.target.closest('button')) return;
+        event.stopPropagation?.();
+      }
       event.preventDefault();
       const pointerId = event.pointerId;
-      try { if (pointerId != null) header.setPointerCapture?.(pointerId); } catch (_) {}
+      try { if (pointerId != null) handle.setPointerCapture?.(pointerId); } catch (_) {}
       const rect = host.getBoundingClientRect();
+      const curVp = typeof ownPipViewportSize === 'function'
+        ? ownPipViewportSize()
+        : {
+          width: Number((typeof window !== 'undefined' && window?.innerWidth) ?? (typeof innerWidth !== 'undefined' ? innerWidth : 0)) || 1280,
+          height: Number((typeof window !== 'undefined' && window?.innerHeight) ?? (typeof innerHeight !== 'undefined' ? innerHeight : 0)) || 720,
+        };
+      const hostW = Number(host.offsetWidth) || parseFloat(host.style.width) || applied.width;
+      const hostH = Number(host.offsetHeight) || parseFloat(host.style.height) || applied.height;
       const startX = event.screenX;
       const startY = event.screenY;
       const startLeft = rect.left;
       const startTop = rect.top;
-      header.style.cursor = 'grabbing';
+      let didMove = false;
+      if (!focusOnly) handle.style.cursor = 'grabbing';
       const move = moveEvent => {
-        const left = Math.max(0, Math.min(innerWidth - host.offsetWidth, startLeft + moveEvent.screenX - startX));
-        const top = Math.max(0, Math.min(innerHeight - host.offsetHeight, startTop + moveEvent.screenY - startY));
+        if (Math.abs((moveEvent.screenX ?? startX) - startX) > 1
+            || Math.abs((moveEvent.screenY ?? startY) - startY) > 1) {
+          didMove = true;
+        }
+        const left = Math.max(0, Math.min(Math.max(0, curVp.width - hostW), startLeft + moveEvent.screenX - startX));
+        const top = Math.max(0, Math.min(Math.max(0, curVp.height - hostH), startTop + moveEvent.screenY - startY));
         host.style.left = `${left}px`;
         host.style.top = `${top}px`;
         host.style.right = 'auto';
@@ -10714,14 +10951,21 @@ function openInPagePipFallback() {
       finishDrag?.();
       const up = () => {
         finishDrag = null;
-        header.style.cursor = 'grab';
-        try { if (pointerId != null) header.releasePointerCapture?.(pointerId); } catch (_) {}
+        if (!focusOnly) handle.style.cursor = 'grab';
+        try { if (pointerId != null) handle.releasePointerCapture?.(pointerId); } catch (_) {}
         iframe.contentDocument.removeEventListener('pointermove', move);
         iframe.contentDocument.removeEventListener('pointerup', up);
         iframe.contentDocument.removeEventListener('pointercancel', up);
         window.removeEventListener?.('pointermove', move);
         window.removeEventListener?.('pointerup', up);
         window.removeEventListener?.('pointercancel', up);
+        if (didMove && typeof writeOwnPipLayout === 'function') {
+          const savedLeft = parseFloat(host.style.left);
+          const savedTop = parseFloat(host.style.top);
+          if (Number.isFinite(savedLeft) && Number.isFinite(savedTop)) {
+            writeOwnPipLayout({ left: savedLeft, top: savedTop });
+          }
+        }
       };
       finishDrag = up;
       iframe.contentDocument.addEventListener('pointermove', move);
@@ -10731,7 +10975,9 @@ function openInPagePipFallback() {
       window.addEventListener?.('pointerup', up);
       window.addEventListener?.('pointercancel', up);
     });
-  }
+  };
+  bindDragHandle(header, false);
+  if (player && player !== header) bindDragHandle(player, true);
   showMergeToast('using floating player fallback');
   return true;
 }
@@ -10755,6 +11001,8 @@ async function openOwnPip() {
       try {
         const requestPipWindow = () => {
           const dims = ownPipDimensions();
+          state._ownPipAppliedSize = { width: dims.width, height: dims.height };
+          state._ownPipSuppressSizeSaveUntil = Date.now() + 250;
           const retryCloned = err => {
             if (typeof cloneInto === 'function' && pageWindow) {
               const msg = String(err?.message || err || '');
@@ -10816,6 +11064,18 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
   state._ownPipMode = mode;
   let resizeRaf = 0;
   let pipSyncTimer = null;
+  let pipSizeSaveTimer = null;
+  let pendingDocSizePatch = null;
+  const flushDocSizeSave = () => {
+    if (pipSizeSaveTimer !== null) {
+      try { clearTimeout(pipSizeSaveTimer); } catch (_) {}
+      pipSizeSaveTimer = null;
+    }
+    if (pendingDocSizePatch && typeof writeOwnPipLayout === 'function') {
+      writeOwnPipLayout(pendingDocSizePatch);
+      pendingDocSizePatch = null;
+    }
+  };
   const schedulePipInterval = typeof pipWindow.setInterval === 'function'
     ? pipWindow.setInterval.bind(pipWindow)
     : (typeof setInterval === 'function' ? setInterval : null);
@@ -10828,6 +11088,20 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
     if (titleEl) {
       try { state._pipUiCache?.delete?.(titleEl); } catch (_) {}
       try { delete titleEl._tssMarqueeSyncKey; } catch (_) {}
+    }
+    if (mode === 'document' && Date.now() >= (state._ownPipSuppressSizeSaveUntil || 0)
+        && typeof writeOwnPipLayout === 'function') {
+      const w = Math.round(Number(pipWindow.innerWidth) || 0);
+      const h = Math.round(Number(pipWindow.innerHeight) || 0);
+      if (w >= 330 && h >= 280
+          && (w !== state._ownPipAppliedSize?.width || h !== state._ownPipAppliedSize?.height)) {
+        state._ownPipAppliedSize = { width: w, height: h };
+        pendingDocSizePatch = { mode: state.pipArtworkMode, width: w, height: h };
+        if (pipSizeSaveTimer !== null) {
+          try { clearTimeout(pipSizeSaveTimer); } catch (_) {}
+        }
+        pipSizeSaveTimer = setTimeout(flushDocSizeSave, 150);
+      }
     }
     syncOwnPipWindow();
   };
@@ -10868,6 +11142,7 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
       try { clearPipInterval?.(pipSyncTimer); } catch (_) {}
       pipSyncTimer = null;
     }
+    flushDocSizeSave();
     pipWindow.removeEventListener('resize', onPipResize);
     pipWindow.removeEventListener?.('focus', onPipFocus);
     pipWindow.removeEventListener('pagehide', onPageHide);
@@ -10908,7 +11183,7 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
     .tss-pip-view-toggle svg{width:13px!important;height:13px!important}
     #tss-pip-player[data-artwork-mode="full"] .tss-pip-track{flex:0 0 auto;min-height:0;display:flex;flex-direction:column;align-items:stretch;gap:9px}
     #tss-pip-player[data-artwork-mode="full"] .tss-pip-track-copy{order:-1;flex:0 0 auto;width:100%}
-    #tss-pip-player[data-artwork-mode="full"] .tss-pip-art{flex:0 0 auto;width:100%;height:auto;min-height:0;aspect-ratio:1;border-radius:0;background:transparent;box-shadow:none}
+    #tss-pip-player[data-artwork-mode="full"] .tss-pip-art{flex:0 0 auto;width:100%;max-width:calc(100vh - 235px);height:auto;min-height:0;max-height:calc(100vh - 235px);margin-inline:auto;aspect-ratio:1;border-radius:0;background:transparent;box-shadow:none}
     #tss-pip-player[data-artwork-mode="full"] .tss-pip-art img{object-fit:cover}
     #tss-pip-player[data-artwork-mode="full"] .tss-pip-wave{margin-top:8px}
     #tss-pip-player[data-artwork-mode="full"] .tss-pip-controls{margin:6px 0 7px}
@@ -10921,7 +11196,7 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
     #tss-pip-player[data-artwork-mode="focus"] .tss-pip-stage{margin-top:0}
     #tss-pip-player[data-artwork-mode="focus"] #tss-pip-now-view{display:flex}
     #tss-pip-player[data-artwork-mode="focus"] .tss-pip-track{height:100%;min-height:0;display:flex;flex-direction:column;align-items:stretch;justify-content:center;gap:12px}
-    #tss-pip-player[data-artwork-mode="focus"] .tss-pip-art{flex:0 0 auto;width:100%;height:auto;min-height:0;aspect-ratio:1;border-radius:12px;background:rgba(255,255,255,.035);box-shadow:0 12px 34px rgba(0,0,0,.52),0 0 0 1px rgba(255,255,255,.08)}
+    #tss-pip-player[data-artwork-mode="focus"] .tss-pip-art{flex:0 0 auto;width:100%;max-width:calc(100vh - 96px);height:auto;min-height:0;max-height:calc(100vh - 96px);margin-inline:auto;aspect-ratio:1;border-radius:12px;background:rgba(255,255,255,.035);box-shadow:0 12px 34px rgba(0,0,0,.52),0 0 0 1px rgba(255,255,255,.08)}
     #tss-pip-player[data-artwork-mode="focus"] .tss-pip-track-copy{order:-1;flex:0 0 auto;width:100%;padding:1px 2px 0;display:flex;flex-direction:column;align-items:center;text-align:center}
     #tss-pip-player[data-artwork-mode="focus"] .tss-pip-artist{order:-1;margin:0 0 5px;color:var(--accent);font-size:11px;font-weight:650;text-align:center}
     #tss-pip-player[data-artwork-mode="focus"] .tss-pip-title{width:100%;font-size:19px;line-height:1.18;text-align:center}
@@ -11219,7 +11494,7 @@ function mountOwnPipWindow(pipWindow, mode = 'document') {
   if (schedulePipInterval) pipSyncTimer = schedulePipInterval(runPipHeartbeat, 500);
 
   applyVisualEffects(pipDocument);
-  setOwnPipArtworkMode(state.pipArtworkMode, pipDocument);
+  setOwnPipArtworkMode(state.pipArtworkMode, pipDocument, { applyResize: false });
   setOwnPipButtonState();
   syncOwnPipWindow();
   return true;
@@ -17088,6 +17363,10 @@ async function next(fromWatcher = false) {
   if (fromWatcher && state.manualAction) { state.manualAction = false; return; }
   if (!fromWatcher) {
     state._userPaused = false;
+    state._nativePlayUnlocked = false;
+    state._nativeHandoffActive = false;
+    if (typeof pauseSoundCloudTransport === 'function') pauseSoundCloudTransport();
+    if (typeof pauseSoundCloud === 'function') pauseSoundCloud();
     if (!state._djVibeSwitching && typeof cancelActiveDjVoiceSpeech === 'function') {
       cancelActiveDjVoiceSpeech({ immediate: false });
     }
@@ -17194,6 +17473,10 @@ async function prevTrack() {
   }
   return runPlaybackOperation('previous', async isCurrent => {
     state._userPaused = false;
+    state._nativePlayUnlocked = false;
+    state._nativeHandoffActive = false;
+    if (typeof pauseSoundCloudTransport === 'function') pauseSoundCloudTransport();
+    if (typeof pauseSoundCloud === 'function') pauseSoundCloud();
     state.manualAction = true;
     state._manualActionAt = Date.now();
     if (typeof cancelActiveDjVoiceSpeech === 'function') cancelActiveDjVoiceSpeech({ immediate: false });
@@ -17269,6 +17552,10 @@ async function jumpTo(qi, ti) {
   }
   if (state.busy) return;
   state._userPaused = false;
+  state._nativePlayUnlocked = false;
+  state._nativeHandoffActive = false;
+  if (typeof pauseSoundCloudTransport === 'function') pauseSoundCloudTransport();
+  if (typeof pauseSoundCloud === 'function') pauseSoundCloud();
   if (typeof cancelActiveDjVoiceSpeech === 'function') cancelActiveDjVoiceSpeech({ immediate: false });
   if (typeof recordDjExplicitSignal === 'function') recordDjExplicitSignal(ti, 'jump-to');
   return runPlaybackOperation('jump', async isCurrent => {
