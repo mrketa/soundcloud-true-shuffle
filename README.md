@@ -1,6 +1,6 @@
 # SoundCloud True Shuffle
 
-[![Version 6.4.2](https://img.shields.io/badge/version-6.4.2-ff5500)](CHANGELOG.md)
+[![Version 6.4.4](https://img.shields.io/badge/version-6.4.4-ff5500)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Install userscript](https://img.shields.io/badge/userscript-install-ff5500)](https://raw.githubusercontent.com/mrketa/soundcloud-true-shuffle/main/dist/SC%20Trueshuffle.user.js)
 

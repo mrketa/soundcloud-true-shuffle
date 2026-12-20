@@ -1,5 +1,17 @@
 # Changelog
 
+## v6.4.4 - 2026-12-20
+
+- Fix **Save as SoundCloud playlist** failing with `sign-in expired or unauthorized` (#8): route `POST /playlists` and same-origin OAuth refresh requests through the page realm's `fetch` (using Firefox Xray-safe `cloneInto` without cross-realm `AbortSignal`) so SoundCloud's session/DataDome headers (`x-datadome-clientid`) are attached alongside `app_version` and `app_locale`, align `oauth_token` cookie parsing with SoundCloud (last matching cookie wins, unquoted/decoded, duplicate-cookie fallback), add bounded `401` recovery (JWT `client_id` match, `client_id` rotation, `/n/api/refresh-token`), and separate challenge `403` responses without retrying challenges.
+- Fix bidirectional playback handoff with SoundCloud's persistent bottom bar (`.playControls__play`, `.playControls__prev`/`.playControls__next`, plus semantic `aria-label` fallback): trusted primary clicks on SoundCloud's bottom bar pause True Shuffle cleanly and yield audio, tab title, and MediaSession control back to SoundCloud, while pressing Play, Next, Previous, or jumping to a track in True Shuffle immediately pauses SoundCloud's bottom bar before taking over.
+- Persist PiP layout across page refreshes (`tss_pip_layout_v1`) and add **Settings → Info → PiP mode** (`Browser window` vs `Floating on page`, persisted in `tss_pip_window_mode`): Document PiP saves custom dimensions per artwork mode (`compact`, `full`, `focus`) across `180–1600` × `140–1200` px via `resize`, the 500 ms heartbeat, and opener `pagehide` flush (with window-chrome offset compensation on `resizeTo`), while **Floating on page** (`#tss-inline-pip`) restores both exact page position and custom size across refreshes on Chrome and Firefox with a dedicated `#tss-inline-pip-resize` corner grip, Focus-mode drag support, and responsive artwork height bounds.
+
+## v6.4.3 - 2026-12-16
+
+- Add **Save queue as a SoundCloud playlist** (#6): Queue sidebar header **Save** dialog supports saving in merged or shuffled order, Private/Public visibility, deduplication, SoundCloud's 500-track limit with live counts, and on-demand track ID resolution.
+- Support generated & algorithmic SoundCloud playlists (#7) under `/discover/sets/...` via `system-playlist` hydration parsing, URN canonicalization, authenticated `/system-playlists/{urn}?representation=full` fallback, and explicit notices when empty or sign-in is required.
+- Trim VM CPU spikes and idle churn: defer post-fade long-track standby prefetch by `2500 ms`, adapt the background watcher between `50 ms` and `250 ms`, skip redundant open-sidebar reflows and hidden/collapsed/DJ control churn, switch `#tss-hub-prog` to `transform: scaleX(...)`, fold `tickPlayTime` into the watcher cadence, relax route polling to `1000 ms`, short-circuit the `MutationObserver` in O(1), and back off idle live-sync polling to `300 s`.
+
 ## v6.4.2 - 2026-12-12
 
 - Switch active crossfade stall detection in `settleScheduledCrossfade` and `waitForCrossfadeSchedule` to monotonic `performance.now()` timestamps (`createdAtMono` / `lastClockAdvanceMono` / `lastIncomingAdvanceMono`) and forgive a single `>= 1500 ms` VM/GC wake-up gap before faulting, preventing false `crossfade-clock-stall` reports from wall-clock NTP steps or brief single-tick VM pauses after multi-week playback while preserving genuine stall recovery.
